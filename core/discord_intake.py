@@ -80,7 +80,8 @@ def start(ident: str, start_goal_mission: Callable[..., dict]) -> dict:
     if not proj or Path(proj["path"]).resolve() != Path(item.get("project_path", "")).resolve():
         raise ValueError("허용 목록에 없는 프로젝트입니다")
     goal = str(item.get("request", "")).strip()
-    result = start_goal_mission(proj["path"], goal, source="discord", request_id=ident)
+    source = "apps:" + item["project"] if item.get("from") == "paperCode Apps" else "discord"
+    result = start_goal_mission(proj["path"], goal, source=source, request_id=ident)
     item["last_result"] = {k: result.get(k) for k in ("status", "error", "message", "mission_id", "run_id") if result.get(k)}
     if result.get("status") in STARTED:
         item["status"] = "started"

@@ -1,0 +1,66 @@
+"""One-shot Mac authorization client for the isolated trial."""
+import json
+import sqlite3
+from datetime import datetime, timezone
+from urllib.request import Request, build_opener, HTTPRedirectHandler
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+class TrialRunner:
+    def __init__(self, origin, token, database):
+        self.origin = origin.rstrip("/")
+        self.token = token
+        self.database = database
+        self.http = build_opener(NoRedirect())
+        with sqlite3.connect(database) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS consumed (request TEXT PRIMARY KEY)")
+
+    def post(self, action, body):
+        req = Request(
+            f"{self.origin}/v1/mac-test/{action}",
+            data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.token}"},
+            method="POST",
+        )
+        with self.http.open(req, timeout=10) as response:
+            data = response.read(16385)
+            if len(data) > 16384:
+                raise ValueError("oversized response")
+            return json.loads(data) if data else {}
+
+    def request(self, app, request_id, expires):
+        reply = self.post("request", {"app": app, "request": str(request_id), "expiresAt": expires.isoformat()})
+
+        if reply.get("request") != str(request_id):
+            raise ValueError("unexpected request confirmation")
+
+    def claim(self, app, request_id, expires, check_idle, execute):
+        # The server owns expiry: an explicit hold survives the original deadline.
+        with sqlite3.connect(self.database) as db:
+            if db.execute("SELECT 1 FROM consumed WHERE request=?", (str(request_id),)).fetchone():
+                return "consumed"
+        idle = check_idle()
+        if type(idle) is not bool:
+            raise ValueError("idle check must return a boolean")
+        reply = self.post("claim", {"app": app, "request": str(request_id), "idle": idle})
+        decision = reply.get("decision")
+        if decision != "run":
+            return decision if decision in ("hold", "wait", "expired", "consumed") else "invalid"
+        if reply.get("request") != str(request_id):
+            return "invalid"
+        try:
+            valid_until = datetime.fromisoformat(reply["expiresAt"].replace("Z", "+00:00"))
+        except (KeyError, ValueError, TypeError, AttributeError):
+            return "invalid"
+        if valid_until.tzinfo is None or datetime.now(timezone.utc) >= valid_until:
+            return "invalid"
+        with sqlite3.connect(self.database) as db:
+            inserted = db.execute("INSERT OR IGNORE INTO consumed VALUES (?)", (str(request_id),)).rowcount
+        if not inserted:
+            return "consumed"
+        execute()
+        return "run"

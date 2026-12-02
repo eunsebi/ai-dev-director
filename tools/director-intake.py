@@ -72,7 +72,9 @@ def mission_info(mid):
         return None
     steps = m.get("steps") or []
     last = steps[-1] if steps else {}
-    return {"mission_id": mid, "status": m.get("status"), "steps": len(steps), "last_step": {k: last.get(k) for k in ("title", "state", "verdict") if last.get(k)},
+    result = last.get("result") or {}
+    return {"independent_review": result.get("review_verdict"), "step_state": result.get("final_state"),
+            "mission_id": mid, "status": m.get("status"), "steps": len(steps), "last_step": {k: last.get(k) for k in ("title", "state", "verdict") if last.get(k)},
             "blocked_reason": (m.get("blocked_reason") or "")[:300] or None, "updated_at": m.get("updated_at")}
 
 
@@ -97,7 +99,7 @@ def submit(project):
         out({"ok": False, "error": "비밀값(토큰·비밀번호 등)으로 보이는 내용이 있어 받지 않았습니다"}, 2)
     all_items = items()
     # 같은 요청을 한 번 더 보내면(재시도 등) 새로 만들지 않고 기다리는 접수 번호를 돌려준다
-    same = next((i for i in all_items if i.get("status") == "waiting" and i.get("project") == project and i.get("request") == text), None)
+    same = next((i for i in all_items if (i.get("status") == "waiting" or sender == i.get("from") == "paperCode Apps") and i.get("project") == project and i.get("request") == text), None)
     if same:
         out({"ok": True, "id": same["id"], "duplicate": True, "project": proj.get("name", project),
              "message": f"이미 접수된 요청입니다({same['id']}). 맥 Director 작업실 「디스코드 접수함」에서 [시작]을 누르면 됩니다."})

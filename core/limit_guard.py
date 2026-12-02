@@ -167,7 +167,12 @@ def resume_due(config: Optional[dict], store, resume: Callable[[str], dict], ale
         providers = providers_in_use(config)
         try:
             snap = (snapshot_fn or fresh_snapshot)(config, opts, providers)
-            hit = over_limit(snap, providers, opts, now)
+            from core import apps_flow
+            if apps_flow.project(m):
+                reason = apps_flow.hold(config)
+                hit = {"label": reason} if reason else None
+            else:
+                hit = over_limit(snap, providers, opts, now)
         except Exception:
             hit = {"provider": None, "label": None, "resets_at": None}
         if hit:

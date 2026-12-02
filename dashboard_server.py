@@ -911,6 +911,12 @@ def start_goal_mission(project_path: str, goal: str, profile: Optional[str] = No
         orch = Orchestrator(config=load_config())
     except Exception as e:
         return {"status": "rejected", "error": str(e)[:300]}
+    from core import apps_flow
+    if apps_flow.project({"source": source}):
+        auto_apply = "off"
+        reason = apps_flow.hold(orch.config)
+        if reason:
+            return {"status": "blocked", "error": reason}
     label = {"solomon": "솔로몬 CEO 지시", "cli": "CLI 지시", "api": "외부 지시", "discord": "디스코드 접수",
              "claude-code": "Claude Code 지시"}.get(source, source)
     cm.add_message(sid, "USER", f"[{label} · {profile}] {goal}")
@@ -1084,6 +1090,14 @@ def resume_limit_paused_missions() -> list:
         MissionRunner._alert(kind, mission, title, lines, dedupe=dedupe)
     resumed = limit_guard.resume_due(load_config(), MissionStore(),
                                      lambda mid: decide_mission(mid, "resume", reason="한도가 풀려 자동 재개", by="DIRECTOR"), alert)
+    # 기존 감시 주기에서만 Discord 결정을 재확인한다. 실행권 소비는 실행기 한 곳에서 한다.
+    from core import apps_flow
+    for mission in MissionStore().all():
+        if (apps_flow.project(mission) and mission.get("status") == "BLOCKED" and mission.get("apps_mac_wait")
+                and str(mission.get("blocked_reason", "")).startswith("맥 시험 Discord 승인")):
+            result = decide_mission(mission["mission_id"], "resume", reason="맥 시험 승인 재확인", by="DIRECTOR")
+            if result.get("status") in ("started", "resumed"):
+                resumed.append(mission["mission_id"])
     if resumed:
         invalidate_status_cache()
     return resumed

@@ -1,0 +1,65 @@
+"""Apps 개발 미션에서만 적용하는 한도와 맥 시험 승인."""
+import os
+import re
+import subprocess
+import time
+from datetime import datetime, timedelta, timezone
+from uuid import uuid4
+
+from core import limit_guard, role_settings
+from core.apps_mac_runner import TrialRunner
+
+
+def project(mission):
+    source = mission.get("source") or ""
+    return source[5:] if re.fullmatch(r"apps:[a-z][a-z0-9-]{0,29}", source) else None
+
+
+def hold(config):
+    try:
+        roles = role_settings.current(config)
+        if roles != {"head": "claude", "builder": "claude", "reviewer": "openai"}:
+            return "Apps 역할 설정 확인 필요 (계획·구현 Claude, 독립 검토 Codex)"
+        snapshot = limit_guard.fresh_snapshot(config, limit_guard.settings(config), ["ANTHROPIC", "OPENAI"])
+        now = time.time()
+        for name in ("ANTHROPIC", "OPENAI"):
+            item = snapshot["providers"][name]
+            if (item.get("error") or item.get("status") not in ("allowed", "allowed_warning")
+                    or not 0 <= now - item["checked_at"] <= 3600):
+                return name + " 사용량 미확인"
+            windows = {w["label"]: w for w in item["windows"]}
+            for label, cap in (("5시간", 90), ("주간", 85)):
+                w = windows[label]
+                pct = w["used_percent"]
+                if type(pct) not in (float, int) or not 0 <= pct <= 100 or not w["resets_at"] > now:
+                    return name + " " + label + " 미확인"
+                if pct >= cap or w.get("status") == "rejected":
+                    return f"{name} {label} {pct}%"
+    except (KeyError, TypeError, OSError, ValueError, AttributeError):
+        return "사용량 미확인"
+    return None
+
+
+def idle():
+    # 관리자가 정한 유휴 기준과 시스템 측정값 둘 다 확인된 경우에만 자동 실행 허용.
+    threshold = os.environ.get("APPS_MAC_IDLE_SECONDS", "")
+    if not threshold.isdigit() or int(threshold) <= 0:
+        return False
+    result = subprocess.run(["/usr/sbin/ioreg", "-c", "IOHIDSystem", "-d", "1"],
+                            capture_output=True, timeout=5, text=True)
+    match = re.search(r'"HIDIdleTime"\s*=\s*(\d+)', result.stdout)
+    return bool(result.returncode == 0 and match and int(match[1]) >= int(threshold) * 10**9)
+
+
+def mac_step(app, step, save, execute):
+    try:
+        runner = TrialRunner(os.environ["APPS_MAC_INGEST"], os.environ["APPS_MAC_TOKEN"], os.environ["APPS_MAC_LEDGER"])
+        if "mac_request" not in step:
+            step["mac_request"] = {"id": str(uuid4()), "expires": (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat()}
+            save()
+        request = step["mac_request"]
+        args = (app, request["id"], datetime.fromisoformat(request["expires"]))
+        runner.request(*args)
+        return runner.claim(*args, idle, execute)
+    except (KeyError, ValueError, OSError, subprocess.SubprocessError):
+        return "승인 서비스 확인 필요"

@@ -195,7 +195,7 @@ class Orchestrator:
         # Parse CLI error and update domain status
         status = self.pm.parse_cli_error(domain, error_msg)
         logger.warning(f"[{stage}] Provider {domain} marked as {status.value} due to: {error_msg[:200]}")
-        if self.config.get('manual_roles') and not autopilot.enabled(self.config):
+        if self.config.get('manual_roles') and (self.config.get('apps_mission') or not autopilot.enabled(self.config)):
             return self._stop(run_id, State.HUMAN_REQUIRED,
                 f'MANUAL_ROLE_UNAVAILABLE: {domain} at {stage}: {error_msg[:200]}', logger, provenance_records)
 
@@ -323,6 +323,8 @@ class Orchestrator:
 
     def _swap_agent(self, role: str, run_id: str, logger: logging.Logger, tried: set, stage: str, why: str) -> bool:
         """Replace HEAD/BUILDER/REVIEWER with another usable provider. Returns False when none is left."""
+        if self.config.get("apps_mission"):
+            return False
         others = {self._get_agent_domain(a) for r, a in (("head", self.head), ("builder", self.builder),
                                                            ("reviewer", self.reviewer)) if r != role}
         if role == "builder" and self.config.get("builder", {}).get("mode") != "proposal":
@@ -1490,7 +1492,7 @@ class Orchestrator:
             cands = self.pm.mark_trial_candidates()
             if cands:
                 logger.warning(f"[Recovery Trial] candidates (claimed only when actually called): {', '.join(cands)}")
-            if self._proxy():
+            if self._proxy() and not self.config.get("apps_mission"):
                 assigned = self._autonomous_role_assignment(req_head, req_builder, req_reviewer, run_id, logger)
             elif self.config.get('manual_roles'):
                 assigned = self.pm.resolve_roles(req_head, req_builder, req_reviewer, strict=True)

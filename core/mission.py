@@ -9,6 +9,7 @@ final worktree. Missions are persisted so a restart continues where it stopped.
 """
 import json
 import os
+import sys
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -194,11 +195,15 @@ class MissionRunner:
     def _advance(self, mission: Dict[str, Any]) -> Dict[str, Any]:
         step = mission["steps"][-1]
         total = mission["max_steps"]
+        from core import apps_flow
+        app = apps_flow.project(mission)
         orch = self.factory()
+        if app:
+            orch.config.update(apps_mission=True, manual_roles=True)
         knobs = autopilot.profile_overrides(orch.config, mission.get("profile"))
         if knobs:                                              # the profile's budgets apply to every run of this mission
             orch.config.setdefault("autonomy", {}).update({k: v for k, v in knobs.items() if k != "max_steps"})
-        if (step.get("result") is None and not step.get("run_id")) or step.get("limit_paused"):
+        if (step.get("result") is None and (app or not step.get("run_id"))) or step.get("limit_paused"):
             paused = self._limit_guard(orch, mission, f"단계 {step['index']} 실행")
             if paused:
                 return paused
@@ -213,7 +218,15 @@ class MissionRunner:
         # a recorded result goes stale when the run moved on afterwards (e.g. the user approved a blocked step)
         stale = step.get("result") is not None and row is not None and row["current_state"] != step["result"].get("final_state")
         if step.get("result") is None or stale:
-            self._execute(orch, mission, step)
+            if app and sys.platform == "darwin" and not (row and row["current_state"] in TERMINAL_STATES):
+                decision = apps_flow.mac_step(app, step, lambda: self.store.save(mission),
+                                              lambda: self._execute(orch, mission, step))
+                if decision != "run":
+                    mission["apps_mac_wait"] = decision in ("wait", "hold")
+                    return self._finish(mission, "BLOCKED", blocked=f"맥 시험 Discord 승인 · {decision}")
+            else:
+                self._execute(orch, mission, step)
+            mission.pop("apps_mac_wait", None)
             step["result"] = self._evidence(orch, step["run_id"])
             self.store.save(mission)
             r = step["result"]
@@ -495,6 +508,13 @@ class MissionRunner:
         try:
             from core import limit_guard
             config = getattr(orch, "config", None) or {}
+            from core import apps_flow
+            if apps_flow.project(mission):
+                reason = apps_flow.hold(config)
+                if reason:
+                    mission["limit_wait"] = limit_guard.wait_record(None, limit_guard.settings(config), "guard")
+                    return self._finish(mission, "BLOCKED", blocked=f"{limit_guard.GUARD_PREFIX}: {reason}")
+                return None
             hit = limit_guard.check(config)
             if not hit:
                 return None
@@ -569,8 +589,25 @@ class MissionRunner:
         self._alert("mission_end", mission, icon, lines, dedupe=f"{status}:{len(mission['steps'])}", mac=True)
         if limit_pause:
             return mission                          # 일시정지: 검수·자동 적용은 미션이 끝난 뒤에
+        from core import apps_flow
         if status == "DONE":
-            self._review(mission)
+            app = apps_flow.project(mission)
+            if app:
+                from core import pre_apply_review
+                config = self._config()
+                if pre_apply_review.review_settings(config, mission.get("project_path", "")):
+                    reason = apps_flow.hold(config)
+                    if reason:
+                        return self._finish(mission, "BLOCKED", blocked=reason)
+                    if sys.platform == "darwin":
+                        decision = apps_flow.mac_step(app, mission.setdefault("apps_review", {}),
+                                                      lambda: self.store.save(mission), lambda: self._review(mission))
+                        if decision != "run":
+                            return self._finish(mission, "BLOCKED", blocked=f"적용 전 검수 Discord 승인 · {decision}")
+                    else:
+                        self._review(mission)
+            else:
+                self._review(mission)
         self._auto_apply(mission)
         return mission
 
