@@ -22,3 +22,20 @@ def test_apps_quota_windows_and_roles(monkeypatch):
     config["reviewer"]["provider"] = "openai"
     item["windows"].pop()
     assert "미확인" in apps_flow.hold(config)
+
+
+def test_apps_mission_waits_before_build(tmp_path, monkeypatch):
+    from core.mission import MissionRunner, MissionStore
+    from schemas.order import OrderSchema
+    from tests.test_v306_head_proxy_autonomy import ORDER, mission_factory
+
+    factory = mission_factory(monkeypatch, [], [])
+    runner = MissionRunner(factory, MissionStore(tmp_path / "missions"))
+    mission = runner.create(str(tmp_path / "greeting"), "인사 앱", OrderSchema(**ORDER),
+                            source="apps:greeting", auto_apply="off")
+    monkeypatch.setattr(apps_flow, "hold", lambda config: "Claude 주간 85%")
+    monkeypatch.setattr(MissionRunner, "_alert", staticmethod(lambda *args, **kwargs: None))
+    paused = runner.run(mission["mission_id"])
+    assert paused["status"] == "BLOCKED"
+    assert "85%" in paused["blocked_reason"]
+    assert paused["steps"][0]["run_id"] is None
