@@ -7,6 +7,7 @@ def test_apps_quota_windows_and_roles(monkeypatch):
     now = time.time()
     config = {role: {"provider": provider} for role, provider in
               (("head", "claude"), ("builder", "claude"), ("reviewer", "openai"))}
+    config["builder"]["mode"] = "proposal"
     item = {"checked_at": now, "status": "allowed", "windows": [
         {"label": label, "used_percent": pct, "resets_at": now + 2000}
         for label, pct in (("5시간", 89), ("주간", 84))]}

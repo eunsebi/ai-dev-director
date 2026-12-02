@@ -20,6 +20,8 @@ def hold(config):
         roles = role_settings.current(config)
         if roles != {"head": "claude", "builder": "claude", "reviewer": "openai"}:
             return "Apps 역할 설정 확인 필요 (계획·구현 Claude, 독립 검토 Codex)"
+        if config["builder"].get("mode") != "proposal":
+            return "Apps 격리 구현안 모드 확인 필요"
         snapshot = limit_guard.fresh_snapshot(config, limit_guard.settings(config), ["ANTHROPIC", "OPENAI"])
         now = time.time()
         for name in ("ANTHROPIC", "OPENAI"):
