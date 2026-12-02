@@ -15,6 +15,12 @@ def project(mission):
     return source[5:] if re.fullmatch(r"apps:[a-z][a-z0-9-]{0,29}", source) else None
 
 
+def fresh(item, now):
+    checked = item.get("checked_at")
+    return (isinstance(checked, (int, float)) and 0 <= now - checked <= 3600 and bool(item.get("windows"))
+            and all(isinstance(w.get("resets_at"), (int, float)) and w["resets_at"] > now for w in item["windows"]))
+
+
 def hold(config):
     try:
         roles = role_settings.current(config)
@@ -24,6 +30,11 @@ def hold(config):
             return "Apps 격리 구현안 모드 확인 필요"
         snapshot = limit_guard.fresh_snapshot(config, limit_guard.settings(config), ["ANTHROPIC", "OPENAI"])
         now = time.time()
+        if not fresh(snapshot["providers"].get("OPENAI") or {}, now):
+            # Codex 기록은 Codex를 써야만 새로 생긴다. 낡았으면 한 번만 짧게 확인하고 다시 읽는다.
+            from core import subscription_limits
+            subscription_limits.probe_codex()
+            snapshot["providers"]["OPENAI"] = subscription_limits.codex_limits()
         for name in ("ANTHROPIC", "OPENAI"):
             item = snapshot["providers"][name]
             if (item.get("error") or item.get("status") not in ("allowed", "allowed_warning")

@@ -13,6 +13,7 @@
   USAGE_LIMIT failure from the ledger.
 """
 import json
+import os
 import subprocess
 import threading
 import time
@@ -157,7 +158,8 @@ def _tail_lines(path: Path, max_bytes: int = 400_000) -> List[str]:
 
 
 def codex_limits() -> Dict[str, Any]:
-    for f in _latest_codex_files():
+    # 짧은 `codex exec` 세션은 창 없는 premium 한도만 남겨(2026-12-03 확인) 최근 6개가 모두 그럴 수 있다. 더 넓게 본다.
+    for f in _latest_codex_files(40):
         try:
             lines = _tail_lines(f)
         except OSError:
@@ -181,6 +183,10 @@ def codex_limits() -> Dict[str, Any]:
                 label = "5시간" if mins == 300 else "주간" if mins == 10080 else "월" if mins >= 40000 else f"{mins}분"
                 windows.append({"key": key, "label": label, "used_percent": w.get("used_percent"),
                                 "resets_at": w.get("resets_at"), "window_minutes": mins})
+            if not windows:
+                # 2026-12-03: 최신 세션이 창 없는 다른 한도(limit_id "premium" 등)만 적으면 그 줄을 건너뛰고 이전 기록을 본다.
+                # 그대로 돌려주면 Codex 5시간·주간이 "미확인"이 되어 Apps 미션이 시작 전부터 막혔다.
+                continue
             at = ev.get("timestamp")
             try:
                 checked = datetime.fromisoformat(str(at).replace("Z", "+00:00")).timestamp()
@@ -189,6 +195,57 @@ def codex_limits() -> Dict[str, Any]:
             return {"windows": windows, "plan": rl.get("plan_type"), "checked_at": checked,
                     "status": "rejected" if rl.get("rate_limit_reached_type") else "allowed"}
     return {"error": "Codex 실행 기록에 한도 정보가 없습니다."}
+
+
+def probe_codex() -> None:
+    """Codex 한도는 Codex 세션 기록에서만 읽힌다. 오래 안 쓰면 기록이 낡아 Apps 미션이 계속 '미확인'으로 대기하므로,
+    낡은 기록을 볼 때만 아주 짧은 읽기 전용 호출로 새 rate_limits 줄을 남긴다(2026-12-03). 한도를 다 쓴 동안에는
+    짧은 세션이 창 없는 premium 줄만 남기므로 기록이 새로 생기지 않고, 그동안은 계속 대기한다."""
+    if os.environ.get("DIRECTOR_TESTING") == "1" and os.environ.get("DIRECTOR_ALLOW_REAL_CLI") != "1":
+        return
+    from core.env_utils import resolve_cli, get_sanitized_env
+    exe = resolve_cli("codex")
+    if not exe:
+        return
+    try:
+        subprocess.run([exe, "exec", "--sandbox", "read-only", "--skip-git-repo-check", "reply ok"],
+                       cwd=str(ROOT / "data"), env=get_sanitized_env(), capture_output=True, text=True,
+                       timeout=PROBE_TIMEOUT, stdin=subprocess.DEVNULL)
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+
+
+_codex_probe = {"running": False, "last": 0.0}
+
+
+def codex_limits_watched(probe_minutes: Any) -> Dict[str, Any]:
+    """콘솔 한도 묶음용 Codex 기록. `subscription_limits.codex_probe_minutes`(기본 0=끔)를 켜면, 기록이 그보다 오래됐거나
+    5시간·주간 창이 없을 때 그 간격에 한 번만 백그라운드로 짧게 확인한다. 회사 Apps 결재 처리기는 이 묶음이 1시간 안의
+    기록이어야 Director 접수를 보낸다(2026-12-03, 기록이 낡으면 접수가 계속 대기하던 문제)."""
+    entry = codex_limits()
+    try:
+        minutes = float(probe_minutes or 0)
+    except (TypeError, ValueError):
+        minutes = 0
+    if minutes <= 0:
+        return entry
+    now = _now()
+    stale = not entry.get("windows") or now - float(entry.get("checked_at") or 0) >= minutes * 60
+    with _lock:
+        start = stale and not _codex_probe["running"] and now - _codex_probe["last"] >= minutes * 60
+        if start:
+            _codex_probe.update(running=True, last=now)
+
+    def run():
+        try:
+            probe_codex()
+        finally:
+            with _lock:
+                _codex_probe["running"] = False
+    if start:
+        threading.Thread(target=run, name="codex-limit-probe", daemon=True).start()
+    entry["probing"] = _codex_probe["running"]
+    return entry
 
 
 # ------------------------------------------------------------------ Antigravity
@@ -297,5 +354,5 @@ def _minutes(opts: Dict[str, Any], key: str) -> float:
 def snapshot(config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     opts = (config or {}).get("subscription_limits") or {}
     return {"now": _now(), "providers": {"ANTHROPIC": claude_limits(_minutes(opts, "claude_probe_minutes")),
-                                         "OPENAI": codex_limits(),
+                                         "OPENAI": codex_limits_watched(opts.get("codex_probe_minutes", 0)),
                                          "GOOGLE": antigravity_limits(_minutes(opts, "antigravity_probe_minutes"))}}

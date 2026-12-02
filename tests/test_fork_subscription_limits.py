@@ -109,3 +109,71 @@ def test_manual_apply_recorded_in_mission_clears_pending_results(tmp_path):
     finally:
         for rid in ids:
             shutil.rmtree(ResultManager.run_dir(rid), ignore_errors=True)
+
+
+def test_codex_limits_skips_event_without_windows(tmp_path, monkeypatch):
+    """2026-12-03: 최신 줄이 창 없는 다른 한도(premium)만 적었으면 그 앞의 Codex 5시간·주간 기록을 쓴다."""
+    day = tmp_path / "2026" / "12" / "03"
+    day.mkdir(parents=True)
+    codex = {"limit_id": "codex", "primary": {"used_percent": 40.0, "window_minutes": 300, "resets_at": 500},
+             "secondary": {"used_percent": 20.0, "window_minutes": 10080, "resets_at": 900}, "plan_type": "plus",
+             "rate_limit_reached_type": None}
+    premium = {"limit_id": "premium", "primary": None, "secondary": None, "plan_type": None,
+               "rate_limit_reached_type": None}
+    (day / "rollout-a.jsonl").write_text("\n".join(
+        json.dumps({"timestamp": f"2026-12-03T0{i}:00:00Z", "type": "event_msg",
+                    "payload": {"type": "token_count", "rate_limits": rl}}) for i, rl in enumerate((codex, premium))
+    ), encoding="utf-8")
+    monkeypatch.setattr(sl, "CODEX_SESSIONS", tmp_path)
+    out = sl.codex_limits()
+    assert [w["label"] for w in out["windows"]] == ["5시간", "주간"]
+    assert out["windows"][0]["used_percent"] == 40.0 and out["plan"] == "plus"
+
+
+def test_codex_limits_looks_past_many_premium_only_sessions(tmp_path, monkeypatch):
+    import os
+    day = tmp_path / "2026" / "12" / "03"
+    day.mkdir(parents=True)
+    windows = {"limit_id": "codex", "primary": {"used_percent": 55.0, "window_minutes": 300, "resets_at": 500},
+               "secondary": None, "plan_type": "plus", "rate_limit_reached_type": None}
+    premium = {"limit_id": "premium", "primary": None, "secondary": None, "plan_type": None, "rate_limit_reached_type": None}
+    for i, rl in enumerate([windows] + [premium] * 8):
+        f = day / f"rollout-{i:02d}.jsonl"
+        f.write_text(json.dumps({"timestamp": "2026-12-03T00:00:00Z", "type": "event_msg",
+                                 "payload": {"type": "token_count", "rate_limits": rl}}), encoding="utf-8")
+        os.utime(f, (1000 + i, 1000 + i))
+    monkeypatch.setattr(sl, "CODEX_SESSIONS", tmp_path)
+    assert sl.codex_limits()["windows"][0]["used_percent"] == 55.0
+
+
+
+def test_probe_codex_never_runs_real_cli_under_tests(monkeypatch):
+    monkeypatch.setenv("DIRECTOR_TESTING", "1")
+    monkeypatch.delenv("DIRECTOR_ALLOW_REAL_CLI", raising=False)
+    monkeypatch.setattr(sl.subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(AssertionError("real CLI")))
+    sl.probe_codex()
+
+
+def test_codex_console_probe_is_opt_in_and_spaced(monkeypatch):
+    """콘솔 묶음의 Codex 확인 호출은 설정했을 때만, 그 간격에 한 번만 돈다."""
+    calls = []
+    monkeypatch.setattr(sl, "codex_limits", lambda: {"windows": [], "checked_at": 0})
+    monkeypatch.setattr(sl, "probe_codex", lambda: calls.append(1))
+    monkeypatch.setattr(sl, "claude_limits", lambda minutes: {})
+    monkeypatch.setattr(sl, "antigravity_limits", lambda minutes: {})
+
+    class Now:
+        t = 10_000.0
+    monkeypatch.setattr(sl, "_now", lambda: Now.t)
+    monkeypatch.setattr(sl.threading, "Thread", lambda target, **k: type("T", (), {"start": staticmethod(target)})())
+    monkeypatch.setattr(sl, "_codex_probe", {"running": False, "last": 0.0})
+    sl.snapshot({})
+    sl.snapshot({"subscription_limits": {"codex_probe_minutes": 0}})
+    assert calls == []
+    cfg = {"subscription_limits": {"codex_probe_minutes": 60}}
+    sl.snapshot(cfg)
+    sl.snapshot(cfg)
+    assert calls == [1]
+    Now.t += 3600
+    sl.snapshot(cfg)
+    assert calls == [1, 1]
