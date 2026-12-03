@@ -6,7 +6,7 @@ from core import apps_flow
 def test_apps_quota_windows_and_roles(monkeypatch):
     now = time.time()
     config = {role: {"provider": provider} for role, provider in
-              (("head", "claude"), ("builder", "claude"), ("reviewer", "openai"))}
+              (("head", "claude"), ("builder", "openai"), ("reviewer", "claude"))}
     config["builder"]["mode"] = "proposal"
     item = {"checked_at": now, "status": "allowed", "windows": [
         {"label": label, "used_percent": pct, "resets_at": now + 2000}
@@ -18,9 +18,9 @@ def test_apps_quota_windows_and_roles(monkeypatch):
         window["used_percent"] = cap
         assert apps_flow.hold(config)
         window["used_percent"] = cap - 1
-    config["reviewer"]["provider"] = "claude"
-    assert "독립 검토" in apps_flow.hold(config)
     config["reviewer"]["provider"] = "openai"
+    assert "독립 검토" in apps_flow.hold(config)
+    config["reviewer"]["provider"] = "claude"
     item["windows"].pop()
     assert "미확인" in apps_flow.hold(config)
 
@@ -46,7 +46,7 @@ def test_apps_stale_codex_record_is_probed_once(monkeypatch):
     """Codex 기록은 Codex를 써야 갱신된다. 낡았으면 짧은 확인 뒤 새 기록으로 판단하고, 그래도 낡으면 대기한다."""
     now = time.time()
     config = {role: {"provider": provider} for role, provider in
-              (("head", "claude"), ("builder", "claude"), ("reviewer", "openai"))}
+              (("head", "claude"), ("builder", "openai"), ("reviewer", "claude"))}
     config["builder"]["mode"] = "proposal"
 
     def item(checked, five=10):
