@@ -11,7 +11,7 @@ COPY requirements.txt .
 RUN python3 -m venv /opt/venv \
     && /opt/venv/bin/pip install --no-cache-dir -r requirements.txt
 
-COPY . .
+COPY --chown=director:director . .
 RUN install -d /opt/director/runs /opt/guard \
     && install -m 0555 deploy/apps-director/guard.py /opt/guard/claude \
     && install -m 0555 deploy/apps-director/guard.py /opt/guard/codex
