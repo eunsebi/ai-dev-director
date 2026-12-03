@@ -18,6 +18,16 @@ mac_test = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mac_test)
 
 
+def test_ssh_diagnostic_only_reports_allowlisted_type(monkeypatch):
+    private_details = b"ssh: connect to host fixture.invalid port 22: Operation not permitted"
+    monkeypatch.setattr(mac_test.subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess(
+        args=[], returncode=255, stdout=b"", stderr=private_details,
+    ))
+    with pytest.raises(mac_test.MailboxSSHError, match=r"^network-access-denied$"):
+        mac_test.ssh_call("private-alias", {"action": "list"})
+    assert mac_test.ssh_failure_type(b"unspecified private content") == "ssh-exit-unknown"
+
+
 def test_remote_waits_reuses_request_and_only_runs_approved_source(tmp_path, monkeypatch):
     repo, mailbox, run, state = (tmp_path / name for name in ("repo", "mail", "run", "mac"))
     for path in (repo, mailbox, run, state):

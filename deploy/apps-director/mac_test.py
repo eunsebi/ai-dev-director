@@ -22,6 +22,32 @@ from core.apps_mac_runner import TrialRunner
 MAILBOX_COMMAND = "mac-mailbox-v1"
 
 
+class MailboxSSHError(Exception):
+    """An allowlisted diagnostic without remote stderr or connection details."""
+
+
+def ssh_failure_type(stderr):
+    message = stderr.lower()
+    reasons = (
+        (b"operation not permitted", "network-access-denied"),
+        (b"no route to host", "network-unreachable"),
+        (b"network is unreachable", "network-unreachable"),
+        (b"connection refused", "connection-refused"),
+        (b"timed out", "connection-timeout"),
+        (b"could not resolve hostname", "hostname-lookup"),
+        (b"host key verification failed", "host-key-verification"),
+        (b"remote host identification has changed", "host-key-verification"),
+        (b"permission denied", "authentication-or-key-access"),
+        (b"no such identity", "key-file-unavailable"),
+        (b"bad configuration option", "ssh-configuration"),
+        (b"mailbox command required", "mailbox-command-rejected"),
+        (b"invalid mailbox request", "mailbox-request-rejected"),
+        (b"connection closed", "connection-closed"),
+        (b"connection reset", "connection-closed"),
+    )
+    return next((kind for phrase, kind in reasons if phrase in message), "ssh-exit-unknown")
+
+
 def mailbox_call(root, message):
     action = message["action"]
     if action == "list":
@@ -57,15 +83,26 @@ def ssh_call(host, message, config_path=None):
     cli = ["/usr/bin/ssh"]
     if config_path:
         cli.extend(["-F", config_path])
-    reply = subprocess.run(
-        [*cli, "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oConnectTimeout=5", "--",
-         host, MAILBOX_COMMAND],
-        input=json.dumps(message).encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=35,
-        check=True,
-    ).stdout
+    try:
+        result = subprocess.run(
+            [*cli, "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oConnectTimeout=5", "--",
+             host, MAILBOX_COMMAND],
+            input=json.dumps(message).encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=35,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise MailboxSSHError("connection-timeout") from None
+    except OSError:
+        raise MailboxSSHError("ssh-executable-unavailable") from None
+    if result.returncode:
+        raise MailboxSSHError(ssh_failure_type(result.stderr))
+    reply = result.stdout
     if len(reply) > MAX_MESSAGE:
-        raise ValueError("oversized reply")
-    return json.loads(reply)
+        raise MailboxSSHError("mailbox-response-size")
+    try:
+        return json.loads(reply)
+    except ValueError:
+        raise MailboxSSHError("mailbox-response-format") from None
 
 
 def execute(app, folder):
@@ -188,6 +225,9 @@ def tick(config):
         for manifest in manifests:
             try:
                 decision = receive_one(manifest, config["apps"], state, trial, call)
+            except MailboxSSHError as exc:
+                print(f"Mac 시험 전달함 접속 유형: {exc}", file=sys.stderr)
+                continue
             except (OSError, ValueError, KeyError):
                 print("Mac 시험 요청 처리 실패", file=sys.stderr)
                 continue
@@ -204,6 +244,8 @@ def main():
     if args.mode == "tick":
         try:
             tick(read_json(args.path))
+        except MailboxSSHError as exc:
+            parser.exit(2, f"Mac 시험 전달함 접속 유형: {exc}\n")
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
             parser.exit(2, "Mac 시험 예약을 확인하세요.\n")
     else:
