@@ -203,6 +203,8 @@ class MissionRunner:
             if not command:
                 return self._finish(mission, "BLOCKED", blocked="검증 명령 미지정")
             orch.config.update(apps_mission=True, manual_roles=True, apps_verification_command=command)
+            if sys.platform == "linux":
+                orch.config["apps_mac_transfer"] = apps_flow.mac_transfer(app)
         knobs = autopilot.profile_overrides(orch.config, mission.get("profile"))
         if knobs:                                              # the profile's budgets apply to every run of this mission
             orch.config.setdefault("autonomy", {}).update({k: v for k, v in knobs.items() if k != "max_steps"})
@@ -228,7 +230,12 @@ class MissionRunner:
                     mission["apps_mac_wait"] = decision in ("wait", "hold")
                     return self._finish(mission, "BLOCKED", blocked=f"맥 시험 Discord 승인 · {decision}")
             else:
-                self._execute(orch, mission, step)
+                from core.apps_mac_exchange import MacTestPending
+                try:
+                    self._execute(orch, mission, step)
+                except MacTestPending as pending:
+                    mission["apps_mac_wait"] = True
+                    return self._finish(mission, "BLOCKED", blocked=str(pending))
             mission.pop("apps_mac_wait", None)
             step["result"] = self._evidence(orch, step["run_id"])
             if step.get("mac_authorization"):
@@ -377,8 +384,11 @@ class MissionRunner:
                         [f"목표: {mission['goal'][:400]}", f"첫 단계: {order.goal[:300]}",
                          f"단계 예산 {mission['max_steps']} · 자동 적용 {mission.get('auto_apply') or 'off'}"],
                         dedupe=rid)
+        from core.apps_mac_exchange import MacTestPending
         try:
             orch.run(project, order.goal, run_id=rid, order=order, base_worktree=mission.get("base_worktree"))
+        except MacTestPending:
+            raise
         except Exception as exc:
             row = orch.sm.get_run(rid) or {}
             if row.get("current_state") not in TERMINAL_STATES:
@@ -484,6 +494,7 @@ class MissionRunner:
             "head_rationale": (dec.get("rationale") or "")[:1200],
             "files_changed": bld.get("files_modified"),
             "repair_rounds": len(orch._load_json(run_id, "repair_history.json") or []),
+            **({"mac_trial": ver["mac_trial"]} if ver.get("mac_trial") else {}),
         }
 
     @staticmethod

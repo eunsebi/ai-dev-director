@@ -27,6 +27,14 @@ def verification_command(app, path):
     return None
 
 
+def mac_transfer(app):
+    mailbox = os.environ.get("DIRECTOR_APPS_MAC_MAILBOX")
+    if not mailbox:
+        return None
+    from core.discord_intake import projects
+    return {"mailbox": mailbox, "app": app, "allow": (projects().get(app) or {}).get("mac_source")}
+
+
 def fresh(item, now):
     checked = item.get("checked_at")
     return (isinstance(checked, (int, float)) and 0 <= now - checked <= 3600 and bool(item.get("windows"))

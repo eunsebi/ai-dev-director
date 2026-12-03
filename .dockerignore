@@ -13,6 +13,7 @@
 !deploy/apps-director/
 !deploy/apps-director/apps.py
 !deploy/apps-director/guard.py
+!deploy/apps-director/mac_test.py
 !config.yaml
 !companion.json
 !companion_server.py

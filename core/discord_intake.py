@@ -38,6 +38,8 @@ def projects() -> Dict[str, Dict[str, Any]]:
         if re.fullmatch(r"[a-z0-9-]{1,30}", str(key)) and isinstance(v, dict) and v.get("path"):
             out[key] = {"path": str(v["path"]), "name": str(v.get("name") or key),
                         "verification_command": v.get("verification_command")}
+            if "mac_source" in v:
+                out[key]["mac_source"] = v["mac_source"]
     return out
 
 

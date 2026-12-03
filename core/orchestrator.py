@@ -460,7 +460,7 @@ class Orchestrator:
                 if created:
                     self._save_json(run_id, 'bootstrap.json', {'test_path': created, 'coverage': 'syntax_only_not_product_acceptance'})
                     self.sm.log_audit(run_id, 'ORCHESTRATOR', 'BOOTSTRAP_TESTS', created)
-            baseline = self._verify(run_id, worktree_path)
+            baseline = self._verification_for_stage(run_id, worktree_path, "baseline")
             self._save_json(run_id, "baseline_verification.json", baseline)
             self.sm.log_audit(run_id, "ORCHESTRATOR", "BASELINE_MEASURED", json.dumps(baseline.get("test_counts") or {}))
         if not baseline.get("passed", False):
@@ -677,6 +677,17 @@ class Orchestrator:
                 state[rel] = None
         return state
 
+    def _verification_for_stage(self, run_id, worktree_path, stage):
+        remote = self.config.get("apps_mac_transfer")
+        if remote:
+            from core.apps_mac_exchange import verify_remote
+            order = self._load_json(run_id, "order.json") or {}
+            result = verify_remote(remote["mailbox"], remote["app"], stage, worktree_path,
+                                   remote["allow"], self._get_run_dir(run_id), goal=order.get("goal") or "")
+            result.update(git_status=GitManager.get_status(worktree_path), git_diff=GitManager.get_diff(worktree_path))
+            return result
+        return self._verify(run_id, worktree_path)
+
     def _verify(self, run_id: str, worktree_path: str) -> Dict[str, Any]:
         """Director verification. In HEAD proxy mode, files the verification run itself created or changed (a CLI
         under test writing its data file, report output, ...) are recorded as verification artifacts: they are the
@@ -791,7 +802,7 @@ class Orchestrator:
             logger.warning(f"Money-moving code detected before test execution: {msg}")
             return None, self._stop(run_id, State.HUMAN_REQUIRED, msg, logger, provenance_records, "LIVE_MONEY_CODE", money)
 
-        verification = self._verify(run_id, worktree_path)
+        verification = self._verification_for_stage(run_id, worktree_path, "changed")
         if repairable:
             verification['passed'] = False
             verification['scope_repairs'] = repairable

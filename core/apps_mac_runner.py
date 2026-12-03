@@ -32,13 +32,23 @@ class TrialRunner:
                 raise ValueError("oversized response")
             return json.loads(data) if data else {}
 
-    def request(self, app, request_id, expires):
-        reply = self.post("request", {"app": app, "request": str(request_id), "expiresAt": expires.isoformat()})
+    def request(self, app, request_id, expires, *, source=None):
+        payload = {"app": app, "request": str(request_id), "expiresAt": expires.isoformat()}
+        if source:
+            payload.update(source)
+        reply = self.post("request", payload)
 
         if reply.get("request") != str(request_id):
             raise ValueError("unexpected request confirmation")
+        if source and reply.get("sourceSha256") != source["sourceSha256"]:
+            raise ValueError("approval service did not bind the source")
+        return reply
 
-    def claim(self, app, request_id, expires, check_idle, execute, record=None):
+    def require_source_approval(self):
+        if self.post("capabilities", {}).get("sourceApproval") != 1:
+            raise ValueError("approval service cannot display and bind a source bundle")
+
+    def claim(self, app, request_id, expires, check_idle, execute, record=None, *, source_sha=None):
         # The server owns expiry: an explicit hold survives the original deadline.
         with sqlite3.connect(self.database) as db:
             if db.execute("SELECT 1 FROM consumed WHERE request=?", (str(request_id),)).fetchone():
@@ -46,14 +56,22 @@ class TrialRunner:
         idle = check_idle()
         if type(idle) is not bool:
             raise ValueError("idle check must return a boolean")
-        reply = self.post("claim", {"app": app, "request": str(request_id), "idle": idle})
+        payload = {"app": app, "request": str(request_id), "idle": idle if source_sha is None else False}
+        if source_sha is not None:
+            payload["sourceSha256"] = source_sha
+        reply = self.post("claim", payload)
         decision = reply.get("decision")
         if decision != "run":
             return decision if decision in ("hold", "wait", "expired", "consumed") else "invalid"
         if reply.get("request") != str(request_id):
             return "invalid"
+        if source_sha is not None and (reply.get("sourceSha256") != source_sha
+                                       or reply.get("authorization") != "discord"):
+            return "invalid"
         try:
             valid_until = datetime.fromisoformat(reply["expiresAt"].replace("Z", "+00:00"))
+            if source_sha is not None and datetime.fromisoformat(reply["approvedAt"]).tzinfo is None:
+                return "invalid"
         except (KeyError, ValueError, TypeError, AttributeError):
             return "invalid"
         if valid_until.tzinfo is None or datetime.now(timezone.utc) >= valid_until:

@@ -1,0 +1,194 @@
+"""One-shot Mac receiver and NAS-side SSH forced command for Apps verification."""
+
+import argparse
+import base64
+import fcntl
+import json
+import os
+import sys
+import tempfile
+import zipfile
+from datetime import datetime
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from core.apps_mac_exchange import (
+    APP, MAX_MESSAGE, SHA, extract, read_json, request_id, validate_result, write_json,
+)
+from core.apps_mac_runner import TrialRunner
+
+
+def mailbox_call(root, message):
+    action = message["action"]
+    if action == "list":
+        manifests = []
+        for path in sorted(root.glob("*/request.json")):
+            directory = path.parent
+            if not ((directory / "result.json").exists() or (directory / "superseded").exists()):
+                manifests.append(read_json(path))
+        return manifests
+    directory = root / request_id(message["request"])
+    if (directory / "superseded").exists():
+        raise ValueError("superseded request")
+    manifest = read_json(directory / "request.json")
+    if message.get("sourceSha256") != manifest["sourceSha256"]:
+        raise ValueError("unexpected request hash")
+    if action == "fetch":
+        return base64.b64encode((directory / "source.zip").read_bytes()).decode("ascii")
+    if action == "result":
+        result = validate_result(message["result"], manifest)
+        # Lock through the conditional write so a retried upload never replaces evidence.
+        with (directory / "result.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            path = directory / "result.json"
+            if path.exists() and read_json(path) != result:
+                raise ValueError("conflicting result")
+            if not path.exists():
+                write_json(path, result)
+        return {"stored": True}
+    raise ValueError("invalid action")
+
+
+def ssh_call(host, message):
+    import subprocess
+
+    reply = subprocess.run(
+        ["/usr/bin/ssh", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oConnectTimeout=5", "--", host],
+        input=json.dumps(message).encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=35,
+        check=True,
+    ).stdout
+    if len(reply) > MAX_MESSAGE:
+        raise ValueError("oversized reply")
+    return json.loads(reply)
+
+
+def execute(app, folder):
+    from core.process_runner import ProcessTreeRunner
+    from core.verifier import Verifier
+
+    command = app["command"]
+    if not isinstance(command, list) or not command or not Path(command[0]).is_absolute():
+        raise ValueError("locally approved absolute command required")
+    isolated = folder / ".director-test"
+    isolated.mkdir()
+    home = isolated / "home"
+    tmp = isolated / "tmp"
+    home.mkdir()
+    tmp.mkdir()
+    env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin", "HOME": str(home), "TMPDIR": str(tmp),
+           "LANG": "en_US.UTF-8"}
+    # The old Android script changes into its own directory. Stage the trusted Mac copy beside the source.
+    if app.get("trusted_script"):
+        source = Path(app["trusted_script"])
+        if not source.is_absolute() or not source.is_file() or source.is_symlink():
+            raise ValueError("invalid local test script")
+        script = folder / ".director-test.sh"
+        with script.open("xb") as stream:
+            stream.write(source.read_bytes())
+        command = [*command, str(script)]
+    timeout = min(900, max(1, int(app.get("timeout", 600))))
+    result = ProcessTreeRunner.run(argv=command, cwd=str(folder), env=env, timeout=timeout, no_output_timeout=timeout)
+    counts = Verifier._parse_test_counts(result.stdout + "\n" + result.stderr)
+    if not counts["total"] and app.get("trusted_pass_line") in result.stdout.splitlines():
+        counts["passed"] = 1
+    if result.timed_out:
+        status = "timeout"
+    elif result.exit_code or not counts["passed"] or counts["failed"]:
+        status = "failed"
+    else:
+        status = "passed"
+    return {"status": status, "passed": counts["passed"], "failed": counts["failed"]}
+
+
+def receive_one(manifest, apps, state, trial, call):
+    app, rid, sha = (manifest[key] for key in ("app", "request", "sourceSha256"))
+    request_id(rid)
+    if not APP.fullmatch(app) or not SHA.fullmatch(sha) or app not in apps:
+        return "unregistered"
+    identity = {"request": rid, "sourceSha256": sha}
+    result_path = state / (rid + ".json")
+    if result_path.exists():
+        result = validate_result(read_json(result_path), manifest)
+        call({"action": "result", **identity, "result": result})
+        return "uploaded"
+    expires = datetime.fromisoformat(manifest["expiresAt"])
+    summary = manifest["changeSummary"]
+    if expires.tzinfo is None or not isinstance(summary, str) or not 1 <= len(summary) <= 500:
+        raise ValueError("invalid request metadata")
+    approval = {}
+    evidence = {"app": app, **identity, "approvedAt": None, "passed": 0, "failed": 0}
+    registered = trial.request(app, rid, expires, source={"sourceSha256": sha, "changeSummary": summary})
+
+    def run():
+        evidence["approvedAt"] = approval["approved_at"]
+        evidence["status"] = "failed"
+        try:
+            with tempfile.TemporaryDirectory(prefix="mac-test-", dir=state) as temporary:
+                folder = Path(temporary)
+                encoded = call({"action": "fetch", **identity})
+                extract(base64.b64decode(encoded, validate=True), sha, folder, apps[app]["source"])
+                evidence.update(execute(apps[app], folder))
+        except (OSError, ValueError, KeyError, zipfile.BadZipFile):
+            print("Mac 시험 소스 또는 실행 확인 실패", file=sys.stderr)
+        finally:
+            write_json(result_path, evidence)
+
+    decision = "expired" if registered.get("decision") == "expired" else trial.claim(
+        app, rid, expires, lambda: False, run, record=approval.update, source_sha=sha,
+    )
+    if decision in ("expired", "consumed"):
+        evidence["status"] = decision
+        write_json(result_path, evidence)
+    if result_path.exists():
+        result = validate_result(read_json(result_path), manifest)
+        call({"action": "result", **identity, "result": result})
+    return decision
+
+
+def tick(config):
+    state = Path(config["state"])
+    if not state.is_absolute() or state.is_symlink() or state.stat().st_mode & 0o077:
+        raise ValueError("private Mac state directory required")
+    origin = urlsplit(config["approval_origin"])
+    if origin.scheme != "https" or not origin.hostname or origin.username or origin.password:
+        raise ValueError("trusted HTTPS approval origin required")
+    with (state / "tick.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        token = Path(config["approval_token_file"]).read_text().strip()
+        trial = TrialRunner(config["approval_origin"], token, state / "consumed.sqlite3")
+        def call(message):
+            return ssh_call(config["ssh_host"], message)
+
+        manifests = call({"action": "list"})
+        if manifests:
+            trial.require_source_approval()
+        for manifest in manifests:
+            try:
+                decision = receive_one(manifest, config["apps"], state, trial, call)
+            except (OSError, ValueError, KeyError):
+                print("Mac 시험 요청 처리 실패", file=sys.stderr)
+                continue
+            if decision in ("run", "uploaded"):
+                break
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("mode", choices=["mailbox", "tick"])
+    parser.add_argument("path", type=Path)
+    args = parser.parse_args()
+    os.umask(0o077)
+    if args.mode == "tick":
+        tick(read_json(args.path))
+    else:
+        payload = sys.stdin.buffer.read(MAX_MESSAGE + 1)
+        if len(payload) > MAX_MESSAGE:
+            raise ValueError("oversized request")
+        print(json.dumps(mailbox_call(args.path, json.loads(payload)), ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

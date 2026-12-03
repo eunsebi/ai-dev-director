@@ -1,0 +1,10 @@
+services:
+  director:
+    image: ${APPS_DIRECTOR_MAC_IMAGE:-apps-director-phase2:local}
+    environment:
+      DIRECTOR_APPS_MAC_MAILBOX: /mac-mailbox
+    volumes:
+      - type: bind
+        source: ${APPS_DIRECTOR_MAC_MAILBOX:?}
+        target: /mac-mailbox
+        bind: {create_host_path: false}

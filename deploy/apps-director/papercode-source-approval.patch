@@ -1,0 +1,3315 @@
+diff --git a/apps/ingest/src/app.ts b/apps/ingest/src/app.ts
+index 19dac0c..cdc1534 100644
+--- a/apps/ingest/src/app.ts
++++ b/apps/ingest/src/app.ts
+@@ -102,14 +102,22 @@ async function authenticate(req: IncomingMessage, scope: string): Promise<Ingest
+ }
+ 
+ async function handleMacTest(path: string, body: Record<string, unknown>, token: string) {
+-  const { app, request, idle, expiresAt } = body;
++  const sourceApproval = process.env.MAC_TEST_SOURCE_APPROVAL === '1';
++  if (path.endsWith('/capabilities')) {
++    return { status: 200, body: { sourceApproval: sourceApproval ? 1 : 0 } };
++  }
++  const { app, request, idle, expiresAt, sourceSha256, changeSummary } = body;
++  const bound = sourceSha256 !== undefined;
++  if ((bound && (!sourceApproval || typeof sourceSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(sourceSha256))) ||
++      (!bound && changeSummary !== undefined)) throw fail(400, 'validation_failed');
++  const hash = typeof sourceSha256 === 'string' ? sourceSha256 : null;
+   if (typeof app !== 'string' || !/^[a-z][a-z0-9-]{0,31}$/.test(app) ||
+       typeof request !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(request)) {
+     throw fail(400, 'validation_failed');
+   }
+   if (path.endsWith('/claim')) {
+     if (typeof idle !== 'boolean') throw fail(400, 'validation_failed');
+-    const result = await claimMacTest(app, request, token, idle);
++    const result = await claimMacTest(app, request, token, idle, hash);
+     if (!result) throw fail(404, 'not_found');
+     return { status: 200, body: result };
+   }
+@@ -118,8 +126,16 @@ async function handleMacTest(path: string, body: Record<string, unknown>, token:
+   if (typeof owner !== 'string' || !/^\d{15,22}$/.test(owner)) throw fail(403, 'insufficient_scope');
+   const expiry = typeof expiresAt === 'string' ? Date.parse(expiresAt) : NaN;
+   if (!Number.isFinite(expiry)) throw fail(400, 'validation_failed');
+-  if (!await registerMacTest(app, request, token, owner, new Date(expiry).toISOString())) throw fail(409, 'idempotency_conflict');
+-  return { status: 200, body: { request } };
++  if (bound && (typeof changeSummary !== 'string' || !changeSummary.trim() ||
++      [...changeSummary].length > 500 || /[\u0000-\u001f\u007f]/.test(changeSummary))) throw fail(400, 'validation_failed');
++  const summary = typeof changeSummary === 'string' ? changeSummary : null;
++  if (!await registerMacTest(app, request, token, owner, new Date(expiry).toISOString(), hash, summary)) {
++    if (hash && expiry <= Date.now()) {
++      return { status: 200, body: { request, sourceSha256: hash, decision: 'expired' } };
++    }
++    throw fail(409, 'idempotency_conflict');
++  }
++  return { status: 200, body: hash ? { request, sourceSha256: hash } : { request } };
+ }
+ 
+ function parseJson(buf: Buffer, req: IncomingMessage): Record<string, unknown> {
+@@ -391,6 +407,7 @@ export function createHandler(cfg: AppConfig) {
+     // LAN·VPN 밖에서 오면 아무것도 없는 척한다
+     if (!ipAllowed(req.socket.remoteAddress, cfg.allowCidrs)) { res.writeHead(404); res.end(); return; }
+     const routes: Record<string, { method: string; scope: string }> = {
++      '/v1/mac-test/capabilities': { method: 'POST', scope: 'mac:test' },
+       '/v1/mac-test/request': { method: 'POST', scope: 'mac:test' },
+       '/v1/mac-test/claim': { method: 'POST', scope: 'mac:test' },
+       '/v1/health': { method: 'GET', scope: '' }, '/v1/news/check': { method: 'POST', scope: 'news:check' }, '/v1/news': { method: 'POST', scope: 'news:write' },
+@@ -430,7 +447,7 @@ export function createHandler(cfg: AppConfig) {
+         : path === '/v1/ops/actions/claim' ? await handleActionClaim(body) : path === '/v1/ops/actions/result' ? await handleActionResult(body, cfg)
+         : await handleCheck(body);
+       status = out.status;
+-      quiet = (path === '/v1/mac-test/claim' && ['hold','wait'].includes((out.body as { decision: string }).decision))
++      quiet = path === '/v1/mac-test/capabilities' || (path === '/v1/mac-test/claim' && ['hold','wait'].includes((out.body as { decision: string }).decision))
+         || path === '/v1/ops/actions/claim' && (out.body as { action?: unknown }).action === null;
+       norm = (out as { norm?: string }).norm ?? null;
+       if (useIdem) await saveIdempotent(token.id, idemKey, bodyHash, out.status, out.body);
+diff --git a/apps/worker/src/approvalwatch.ts b/apps/worker/src/approvalwatch.ts
+index 7b563a6..7492300 100644
+--- a/apps/worker/src/approvalwatch.ts
++++ b/apps/worker/src/approvalwatch.ts
+@@ -108,9 +108,12 @@ export async function approvalCloseTick(deps: CloseDeps = { bot: botConfig(), li
+ export async function macTestWatchTick() {
+   const cfg = botConfig();
+   if (!cfg || !await channelOn('discord')) return;
+-  await notifyNextMacTest(async (app, request) => {
++  await notifyNextMacTest(async (app, request, hash, summary) => {
++    const details = hash
++      ? `\n변경 내용: ${summary?.replace(/[\\*_~\`>|]/g, (ch) => '\\' + ch)}\n소스 SHA-256: ${hash}\n승인 버튼을 누르면 이 소스를 시험해요.`
++      : '\n승인하면 실행해요. 30분 동안 응답이 없으면 맥이 유휴 상태를 확인한 뒤 실행해요.';
+     await sendBotMessage(cfg, {
+-      content: `맥 시험 · ${app} · ${request}\n승인하면 실행해요. 30분 동안 응답이 없으면 맥이 유휴 상태를 확인한 뒤 실행해요. 대기를 누르면 재개할 때까지 기다려요.`,
++      content: `맥 시험 · ${app} · ${request}${details} 대기를 누르면 재개할 때까지 기다려요.`,
+       components: macTestButtons(app, request),
+     });
+   });
+diff --git a/packages/core/migrations/0031_mac_test_source_approval.sql b/packages/core/migrations/0031_mac_test_source_approval.sql
+new file mode 100644
+index 0000000..9720555
+--- /dev/null
++++ b/packages/core/migrations/0031_mac_test_source_approval.sql
+@@ -0,0 +1,7 @@
++ALTER TABLE "mac_test_requests" ADD COLUMN "source_sha256" text;
++--> statement-breakpoint
++ALTER TABLE "mac_test_requests" ADD COLUMN "change_summary" text;
++--> statement-breakpoint
++ALTER TABLE "mac_test_requests" ADD CONSTRAINT "mac_test_source_pair" CHECK (("mac_test_requests"."source_sha256" IS NULL AND "mac_test_requests"."change_summary" IS NULL) OR
++    ("mac_test_requests"."source_sha256" IS NOT NULL AND "mac_test_requests"."change_summary" IS NOT NULL AND
++    "mac_test_requests"."source_sha256" ~ '^[a-f0-9]{64}$' AND char_length("mac_test_requests"."change_summary") BETWEEN 1 AND 500));
+diff --git a/packages/core/migrations/meta/0031_snapshot.json b/packages/core/migrations/meta/0031_snapshot.json
+new file mode 100644
+index 0000000..e403782
+--- /dev/null
++++ b/packages/core/migrations/meta/0031_snapshot.json
+@@ -0,0 +1,3112 @@
++{
++  "id": "1291f2e6-557f-4011-839e-9ad0435a5468",
++  "prevId": "fb52d0b1-abb3-49cf-88da-a72969a2d85b",
++  "version": "7",
++  "dialect": "postgresql",
++  "tables": {
++    "public.admin_access_log": {
++      "name": "admin_access_log",
++      "schema": "",
++      "columns": {
++        "id": {
++          "name": "id",
++          "type": "uuid",
++          "primaryKey": true,
++          "notNull": true,
++          "default": "uuidv7()"
++        },
++        "at": {
++          "name": "at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "now()"
++        },
++        "session_hash_prefix": {
++          "name": "session_hash_prefix",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "ip": {
++          "name": "ip",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "method": {
++          "name": "method",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "path": {
++          "name": "path",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "status": {
++          "name": "status",
++          "type": "integer",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "action": {
++          "name": "action",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "target_id": {
++          "name": "target_id",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "ua": {
++          "name": "ua",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        }
++      },
++      "indexes": {
++        "admin_access_log_at_idx": {
++          "name": "admin_access_log_at_idx",
++          "columns": [
++            {
++              "expression": "at",
++              "isExpression": false,
++              "asc": true,
++              "nulls": "last"
++            }
++          ],
++          "isUnique": false,
++          "concurrently": false,
++          "method": "btree",
++          "with": {}
++        }
++      },
++      "foreignKeys": {},
++      "compositePrimaryKeys": {},
++      "uniqueConstraints": {},
++      "policies": {},
++      "checkConstraints": {},
++      "isRLSEnabled": false
++    },
++    "public.admin_probe_log": {
++      "name": "admin_probe_log",
++      "schema": "",
++      "columns": {
++        "at": {
++          "name": "at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "ip": {
++          "name": "ip",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "area": {
++          "name": "area",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "path": {
++          "name": "path",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "ua": {
++          "name": "ua",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "hits": {
++          "name": "hits",
++          "type": "integer",
++          "primaryKey": false,
++          "notNull": true,
++          "default": 1
++        }
++      },
++      "indexes": {},
++      "foreignKeys": {},
++      "compositePrimaryKeys": {
++        "admin_probe_log_at_ip_area_pk": {
++          "name": "admin_probe_log_at_ip_area_pk",
++          "columns": [
++            "at",
++            "ip",
++            "area"
++          ]
++        }
++      },
++      "uniqueConstraints": {},
++      "policies": {},
++      "checkConstraints": {},
++      "isRLSEnabled": false
++    },
++    "public.admin_user": {
++      "name": "admin_user",
++      "schema": "",
++      "columns": {
++        "id": {
++          "name": "id",
++          "type": "smallint",
++          "primaryKey": true,
++          "notNull": true,
++          "default": 1
++        },
++        "emails": {
++          "name": "emails",
++          "type": "text[]",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "password_hash": {
++          "name": "password_hash",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "totp_secret_enc": {
++          "name": "totp_secret_enc",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "totp_last_step": {
++          "name": "totp_last_step",
++          "type": "bigint",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "created_at": {
++          "name": "created_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "now()"
++        },
++        "updated_at": {
++          "name": "updated_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "now()"
++        }
++      },
++      "indexes": {},
++      "foreignKeys": {},
++      "compositePrimaryKeys": {},
++      "uniqueConstraints": {},
++      "policies": {},
++      "checkConstraints": {
++        "admin_user_single_row": {
++          "name": "admin_user_single_row",
++          "value": "\"admin_user\".\"id\" = 1"
++        }
++      },
++      "isRLSEnabled": false
++    },
++    "public.api_tokens": {
++      "name": "api_tokens",
++      "schema": "",
++      "columns": {
++        "id": {
++          "name": "id",
++          "type": "uuid",
++          "primaryKey": true,
++          "notNull": true,
++          "default": "uuidv7()"
++        },
++        "name": {
++          "name": "name",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "prefix": {
++          "name": "prefix",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "token_hash": {
++          "name": "token_hash",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "scopes": {
++          "name": "scopes",
++          "type": "text[]",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "created_at": {
++          "name": "created_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "now()"
++        },
++        "expires_at": {
++          "name": "expires_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "last_used_at": {
++          "name": "last_used_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "revoked_at": {
++          "name": "revoked_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": false
++        }
++      },
++      "indexes": {},
++      "foreignKeys": {},
++      "compositePrimaryKeys": {},
++      "uniqueConstraints": {
++        "api_tokens_token_hash_unique": {
++          "name": "api_tokens_token_hash_unique",
++          "nullsNotDistinct": false,
++          "columns": [
++            "token_hash"
++          ]
++        }
++      },
++      "policies": {},
++      "checkConstraints": {},
++      "isRLSEnabled": false
++    },
++    "public.auth_challenges": {
++      "name": "auth_challenges",
++      "schema": "",
++      "columns": {
++        "id": {
++          "name": "id",
++          "type": "uuid",
++          "primaryKey": true,
++          "notNull": true,
++          "default": "uuidv7()"
++        },
++        "purpose": {
++          "name": "purpose",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "challenge": {
++          "name": "challenge",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "session_hash": {
++          "name": "session_hash",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "enroll_hash": {
++          "name": "enroll_hash",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "created_at": {
++          "name": "created_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "now()"
++        },
++        "expires_at": {
++          "name": "expires_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "used_at": {
++          "name": "used_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": false
++        }
++      },
++      "indexes": {},
++      "foreignKeys": {},
++      "compositePrimaryKeys": {},
++      "uniqueConstraints": {},
++      "policies": {},
++      "checkConstraints": {},
++      "isRLSEnabled": false
++    },
++    "public.categories": {
++      "name": "categories",
++      "schema": "",
++      "columns": {
++        "id": {
++          "name": "id",
++          "type": "uuid",
++          "primaryKey": true,
++          "notNull": true,
++          "default": "uuidv7()"
++        },
++        "parent_id": {
++          "name": "parent_id",
++          "type": "uuid",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "slug": {
++          "name": "slug",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "name": {
++          "name": "name",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "description": {
++          "name": "description",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "icon": {
++          "name": "icon",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "sort_order": {
++          "name": "sort_order",
++          "type": "integer",
++          "primaryKey": false,
++          "notNull": true,
++          "default": 0
++        },
++        "is_visible": {
++          "name": "is_visible",
++          "type": "boolean",
++          "primaryKey": false,
++          "notNull": true,
++          "default": true
++        },
++        "kind": {
++          "name": "kind",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "'general'"
++        },
++        "news_auto_publish": {
++          "name": "news_auto_publish",
++          "type": "boolean",
++          "primaryKey": false,
++          "notNull": true,
++          "default": false
++        },
++        "created_at": {
++          "name": "created_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "now()"
++        },
++        "updated_at": {
++          "name": "updated_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "now()"
++        }
++      },
++      "indexes": {},
++      "foreignKeys": {
++        "categories_parent_id_categories_id_fk": {
++          "name": "categories_parent_id_categories_id_fk",
++          "tableFrom": "categories",
++          "tableTo": "categories",
++          "columnsFrom": [
++            "parent_id"
++          ],
++          "columnsTo": [
++            "id"
++          ],
++          "onDelete": "restrict",
++          "onUpdate": "no action"
++        }
++      },
++      "compositePrimaryKeys": {},
++      "uniqueConstraints": {
++        "categories_parent_slug_uq": {
++          "name": "categories_parent_slug_uq",
++          "nullsNotDistinct": true,
++          "columns": [
++            "parent_id",
++            "slug"
++          ]
++        }
++      },
++      "policies": {},
++      "checkConstraints": {},
++      "isRLSEnabled": false
++    },
++    "public.company_approval_alerts": {
++      "name": "company_approval_alerts",
++      "schema": "",
++      "columns": {
++        "approval_id": {
++          "name": "approval_id",
++          "type": "text",
++          "primaryKey": true,
++          "notNull": true
++        },
++        "mission": {
++          "name": "mission",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "stage": {
++          "name": "stage",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "title": {
++          "name": "title",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "kind": {
++          "name": "kind",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "usage": {
++          "name": "usage",
++          "type": "jsonb",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "seen_at": {
++          "name": "seen_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "now()"
++        },
++        "notified_at": {
++          "name": "notified_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "discord_message_id": {
++          "name": "discord_message_id",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "discord_closed_at": {
++          "name": "discord_closed_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": false
++        }
++      },
++      "indexes": {},
++      "foreignKeys": {},
++      "compositePrimaryKeys": {},
++      "uniqueConstraints": {},
++      "policies": {},
++      "checkConstraints": {},
++      "isRLSEnabled": false
++    },
++    "public.enroll_tokens": {
++      "name": "enroll_tokens",
++      "schema": "",
++      "columns": {
++        "token_hash": {
++          "name": "token_hash",
++          "type": "text",
++          "primaryKey": true,
++          "notNull": true
++        },
++        "created_at": {
++          "name": "created_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "now()"
++        },
++        "expires_at": {
++          "name": "expires_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "used_at": {
++          "name": "used_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": false
++        }
++      },
++      "indexes": {},
++      "foreignKeys": {},
++      "compositePrimaryKeys": {},
++      "uniqueConstraints": {},
++      "policies": {},
++      "checkConstraints": {},
++      "isRLSEnabled": false
++    },
++    "public.guestbook_entries": {
++      "name": "guestbook_entries",
++      "schema": "",
++      "columns": {
++        "id": {
++          "name": "id",
++          "type": "uuid",
++          "primaryKey": true,
++          "notNull": true,
++          "default": "uuidv7()"
++        },
++        "name": {
++          "name": "name",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "'익명'"
++        },
++        "message": {
++          "name": "message",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "message_hash": {
++          "name": "message_hash",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "status": {
++          "name": "status",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "spam_score": {
++          "name": "spam_score",
++          "type": "integer",
++          "primaryKey": false,
++          "notNull": true,
++          "default": 0
++        },
++        "spam_reasons": {
++          "name": "spam_reasons",
++          "type": "text[]",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "'{}'::text[]"
++        },
++        "ip_hash": {
++          "name": "ip_hash",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "ua_hash": {
++          "name": "ua_hash",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "created_at": {
++          "name": "created_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "now()"
++        }
++      },
++      "indexes": {
++        "guestbook_status_created_idx": {
++          "name": "guestbook_status_created_idx",
++          "columns": [
++            {
++              "expression": "status",
++              "isExpression": false,
++              "asc": true,
++              "nulls": "last"
++            },
++            {
++              "expression": "created_at",
++              "isExpression": false,
++              "asc": false,
++              "nulls": "last"
++            }
++          ],
++          "isUnique": false,
++          "concurrently": false,
++          "method": "btree",
++          "with": {}
++        },
++        "guestbook_ip_created_idx": {
++          "name": "guestbook_ip_created_idx",
++          "columns": [
++            {
++              "expression": "ip_hash",
++              "isExpression": false,
++              "asc": true,
++              "nulls": "last"
++            },
++            {
++              "expression": "created_at",
++              "isExpression": false,
++              "asc": true,
++              "nulls": "last"
++            }
++          ],
++          "isUnique": false,
++          "concurrently": false,
++          "method": "btree",
++          "with": {}
++        },
++        "guestbook_msg_created_idx": {
++          "name": "guestbook_msg_created_idx",
++          "columns": [
++            {
++              "expression": "message_hash",
++              "isExpression": false,
++              "asc": true,
++              "nulls": "last"
++            },
++            {
++              "expression": "created_at",
++              "isExpression": false,
++              "asc": true,
++              "nulls": "last"
++            }
++          ],
++          "isUnique": false,
++          "concurrently": false,
++          "method": "btree",
++          "with": {}
++        }
++      },
++      "foreignKeys": {},
++      "compositePrimaryKeys": {},
++      "uniqueConstraints": {},
++      "policies": {},
++      "checkConstraints": {
++        "guestbook_message_len": {
++          "name": "guestbook_message_len",
++          "value": "char_length(\"guestbook_entries\".\"message\") BETWEEN 1 AND 500"
++        },
++        "guestbook_name_len": {
++          "name": "guestbook_name_len",
++          "value": "char_length(\"guestbook_entries\".\"name\") BETWEEN 1 AND 20"
++        },
++        "guestbook_status_chk": {
++          "name": "guestbook_status_chk",
++          "value": "\"guestbook_entries\".\"status\" IN ('visible', 'pending', 'hidden')"
++        }
++      },
++      "isRLSEnabled": false
++    },
++    "public.ingest_idempotency": {
++      "name": "ingest_idempotency",
++      "schema": "",
++      "columns": {
++        "token_id": {
++          "name": "token_id",
++          "type": "uuid",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "key": {
++          "name": "key",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "body_hash": {
++          "name": "body_hash",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "status": {
++          "name": "status",
++          "type": "integer",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "response": {
++          "name": "response",
++          "type": "jsonb",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "created_at": {
++          "name": "created_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "now()"
++        }
++      },
++      "indexes": {},
++      "foreignKeys": {},
++      "compositePrimaryKeys": {
++        "ingest_idempotency_token_id_key_pk": {
++          "name": "ingest_idempotency_token_id_key_pk",
++          "columns": [
++            "token_id",
++            "key"
++          ]
++        }
++      },
++      "uniqueConstraints": {},
++      "policies": {},
++      "checkConstraints": {},
++      "isRLSEnabled": false
++    },
++    "public.ingest_log": {
++      "name": "ingest_log",
++      "schema": "",
++      "columns": {
++        "id": {
++          "name": "id",
++          "type": "uuid",
++          "primaryKey": true,
++          "notNull": true,
++          "default": "uuidv7()"
++        },
++        "at": {
++          "name": "at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "now()"
++        },
++        "token_id": {
++          "name": "token_id",
++          "type": "uuid",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "request_id": {
++          "name": "request_id",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "endpoint": {
++          "name": "endpoint",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "status": {
++          "name": "status",
++          "type": "integer",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "error_code": {
++          "name": "error_code",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "source_url_norm": {
++          "name": "source_url_norm",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        }
++      },
++      "indexes": {
++        "ingest_log_token_at_idx": {
++          "name": "ingest_log_token_at_idx",
++          "columns": [
++            {
++              "expression": "token_id",
++              "isExpression": false,
++              "asc": true,
++              "nulls": "last"
++            },
++            {
++              "expression": "at",
++              "isExpression": false,
++              "asc": true,
++              "nulls": "last"
++            }
++          ],
++          "isUnique": false,
++          "concurrently": false,
++          "method": "btree",
++          "with": {}
++        },
++        "ingest_log_at_idx": {
++          "name": "ingest_log_at_idx",
++          "columns": [
++            {
++              "expression": "at",
++              "isExpression": false,
++              "asc": true,
++              "nulls": "last"
++            }
++          ],
++          "isUnique": false,
++          "concurrently": false,
++          "method": "btree",
++          "with": {}
++        }
++      },
++      "foreignKeys": {},
++      "compositePrimaryKeys": {},
++      "uniqueConstraints": {},
++      "policies": {},
++      "checkConstraints": {},
++      "isRLSEnabled": false
++    },
++    "public.link_groups": {
++      "name": "link_groups",
++      "schema": "",
++      "columns": {
++        "id": {
++          "name": "id",
++          "type": "uuid",
++          "primaryKey": true,
++          "notNull": true,
++          "default": "uuidv7()"
++        },
++        "name": {
++          "name": "name",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "sort_order": {
++          "name": "sort_order",
++          "type": "integer",
++          "primaryKey": false,
++          "notNull": true,
++          "default": 0
++        },
++        "created_at": {
++          "name": "created_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "now()"
++        },
++        "updated_at": {
++          "name": "updated_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "now()"
++        }
++      },
++      "indexes": {},
++      "foreignKeys": {},
++      "compositePrimaryKeys": {},
++      "uniqueConstraints": {},
++      "policies": {},
++      "checkConstraints": {},
++      "isRLSEnabled": false
++    },
++    "public.link_health": {
++      "name": "link_health",
++      "schema": "",
++      "columns": {
++        "link_id": {
++          "name": "link_id",
++          "type": "uuid",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "checked_at": {
++          "name": "checked_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "now()"
++        },
++        "ok": {
++          "name": "ok",
++          "type": "boolean",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "status_code": {
++          "name": "status_code",
++          "type": "integer",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "latency_ms": {
++          "name": "latency_ms",
++          "type": "integer",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "error": {
++          "name": "error",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        }
++      },
++      "indexes": {},
++      "foreignKeys": {
++        "link_health_link_id_server_links_id_fk": {
++          "name": "link_health_link_id_server_links_id_fk",
++          "tableFrom": "link_health",
++          "tableTo": "server_links",
++          "columnsFrom": [
++            "link_id"
++          ],
++          "columnsTo": [
++            "id"
++          ],
++          "onDelete": "cascade",
++          "onUpdate": "no action"
++        }
++      },
++      "compositePrimaryKeys": {
++        "link_health_link_id_checked_at_pk": {
++          "name": "link_health_link_id_checked_at_pk",
++          "columns": [
++            "link_id",
++            "checked_at"
++          ]
++        }
++      },
++      "uniqueConstraints": {},
++      "policies": {},
++      "checkConstraints": {},
++      "isRLSEnabled": false
++    },
++    "public.login_attempts": {
++      "name": "login_attempts",
++      "schema": "",
++      "columns": {
++        "id": {
++          "name": "id",
++          "type": "uuid",
++          "primaryKey": true,
++          "notNull": true,
++          "default": "uuidv7()"
++        },
++        "at": {
++          "name": "at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "now()"
++        },
++        "ip": {
++          "name": "ip",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "method": {
++          "name": "method",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "ok": {
++          "name": "ok",
++          "type": "boolean",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "reason": {
++          "name": "reason",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        }
++      },
++      "indexes": {
++        "login_attempts_at_idx": {
++          "name": "login_attempts_at_idx",
++          "columns": [
++            {
++              "expression": "at",
++              "isExpression": false,
++              "asc": true,
++              "nulls": "last"
++            }
++          ],
++          "isUnique": false,
++          "concurrently": false,
++          "method": "btree",
++          "with": {}
++        },
++        "login_attempts_ip_at_idx": {
++          "name": "login_attempts_ip_at_idx",
++          "columns": [
++            {
++              "expression": "ip",
++              "isExpression": false,
++              "asc": true,
++              "nulls": "last"
++            },
++            {
++              "expression": "at",
++              "isExpression": false,
++              "asc": true,
++              "nulls": "last"
++            }
++          ],
++          "isUnique": false,
++          "concurrently": false,
++          "method": "btree",
++          "with": {}
++        }
++      },
++      "foreignKeys": {},
++      "compositePrimaryKeys": {},
++      "uniqueConstraints": {},
++      "policies": {},
++      "checkConstraints": {},
++      "isRLSEnabled": false
++    },
++    "public.login_lock": {
++      "name": "login_lock",
++      "schema": "",
++      "columns": {
++        "scope": {
++          "name": "scope",
++          "type": "text",
++          "primaryKey": true,
++          "notNull": true
++        },
++        "until": {
++          "name": "until",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "count": {
++          "name": "count",
++          "type": "integer",
++          "primaryKey": false,
++          "notNull": true,
++          "default": 1
++        },
++        "updated_at": {
++          "name": "updated_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "now()"
++        }
++      },
++      "indexes": {},
++      "foreignKeys": {},
++      "compositePrimaryKeys": {},
++      "uniqueConstraints": {},
++      "policies": {},
++      "checkConstraints": {},
++      "isRLSEnabled": false
++    },
++    "public.mac_test_requests": {
++      "name": "mac_test_requests",
++      "schema": "",
++      "columns": {
++        "request": {
++          "name": "request",
++          "type": "uuid",
++          "primaryKey": true,
++          "notNull": true
++        },
++        "app": {
++          "name": "app",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "owner": {
++          "name": "owner",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "token_id": {
++          "name": "token_id",
++          "type": "uuid",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "state": {
++          "name": "state",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "'pending'"
++        },
++        "expires_at": {
++          "name": "expires_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "notified_at": {
++          "name": "notified_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "approved_at": {
++          "name": "approved_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "source_sha256": {
++          "name": "source_sha256",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "change_summary": {
++          "name": "change_summary",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        }
++      },
++      "indexes": {},
++      "foreignKeys": {},
++      "compositePrimaryKeys": {},
++      "uniqueConstraints": {},
++      "policies": {},
++      "checkConstraints": {
++        "mac_test_state": {
++          "name": "mac_test_state",
++          "value": "\"mac_test_requests\".\"state\" IN ('pending','held','approved','consumed')"
++        },
++        "mac_test_source_pair": {
++          "name": "mac_test_source_pair",
++          "value": "(\"mac_test_requests\".\"source_sha256\" IS NULL AND \"mac_test_requests\".\"change_summary\" IS NULL) OR\n    (\"mac_test_requests\".\"source_sha256\" IS NOT NULL AND \"mac_test_requests\".\"change_summary\" IS NOT NULL AND\n    \"mac_test_requests\".\"source_sha256\" ~ '^[a-f0-9]{64}$' AND char_length(\"mac_test_requests\".\"change_summary\") BETWEEN 1 AND 500)"
++        }
++      },
++      "isRLSEnabled": false
++    },
++    "public.media": {
++      "name": "media",
++      "schema": "",
++      "columns": {
++        "id": {
++          "name": "id",
++          "type": "uuid",
++          "primaryKey": true,
++          "notNull": true,
++          "default": "uuidv7()"
++        },
++        "sha256": {
++          "name": "sha256",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "path": {
++          "name": "path",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "mime": {
++          "name": "mime",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "width": {
++          "name": "width",
++          "type": "integer",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "height": {
++          "name": "height",
++          "type": "integer",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "bytes": {
++          "name": "bytes",
++          "type": "integer",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "variants": {
++          "name": "variants",
++          "type": "jsonb",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "alt": {
++          "name": "alt",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "origin": {
++          "name": "origin",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "origin_ref": {
++          "name": "origin_ref",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "visibility": {
++          "name": "visibility",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "'private'"
++        },
++        "created_at": {
++          "name": "created_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "now()"
++        }
++      },
++      "indexes": {},
++      "foreignKeys": {},
++      "compositePrimaryKeys": {},
++      "uniqueConstraints": {
++        "media_sha256_unique": {
++          "name": "media_sha256_unique",
++          "nullsNotDistinct": false,
++          "columns": [
++            "sha256"
++          ]
++        }
++      },
++      "policies": {},
++      "checkConstraints": {},
++      "isRLSEnabled": false
++    },
++    "public.news_items": {
++      "name": "news_items",
++      "schema": "",
++      "columns": {
++        "post_id": {
++          "name": "post_id",
++          "type": "uuid",
++          "primaryKey": true,
++          "notNull": true
++        },
++        "source_url": {
++          "name": "source_url",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "source_url_norm": {
++          "name": "source_url_norm",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "source_name": {
++          "name": "source_name",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "source_published_at": {
++          "name": "source_published_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "collected_at": {
++          "name": "collected_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "collector": {
++          "name": "collector",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "collector_run_id": {
++          "name": "collector_run_id",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "review_state": {
++          "name": "review_state",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "'pending'"
++        },
++        "review_note": {
++          "name": "review_note",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "reviewed_at": {
++          "name": "reviewed_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "flags": {
++          "name": "flags",
++          "type": "text[]",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "'{}'::text[]"
++        },
++        "summary_md": {
++          "name": "summary_md",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "key_points": {
++          "name": "key_points",
++          "type": "text[]",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "'{}'::text[]"
++        },
++        "my_take": {
++          "name": "my_take",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "language": {
++          "name": "language",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "'ko'"
++        },
++        "collector_model": {
++          "name": "collector_model",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        }
++      },
++      "indexes": {},
++      "foreignKeys": {
++        "news_items_post_id_posts_id_fk": {
++          "name": "news_items_post_id_posts_id_fk",
++          "tableFrom": "news_items",
++          "tableTo": "posts",
++          "columnsFrom": [
++            "post_id"
++          ],
++          "columnsTo": [
++            "id"
++          ],
++          "onDelete": "cascade",
++          "onUpdate": "no action"
++        }
++      },
++      "compositePrimaryKeys": {},
++      "uniqueConstraints": {
++        "news_items_source_url_norm_unique": {
++          "name": "news_items_source_url_norm_unique",
++          "nullsNotDistinct": false,
++          "columns": [
++            "source_url_norm"
++          ]
++        }
++      },
++      "policies": {},
++      "checkConstraints": {},
++      "isRLSEnabled": false
++    },
++    "public.news_runs": {
++      "name": "news_runs",
++      "schema": "",
++      "columns": {
++        "run_id": {
++          "name": "run_id",
++          "type": "text",
++          "primaryKey": true,
++          "notNull": true
++        },
++        "collector": {
++          "name": "collector",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "started_at": {
++          "name": "started_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "now()"
++        },
++        "finished_at": {
++          "name": "finished_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "candidates": {
++          "name": "candidates",
++          "type": "integer",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "sent": {
++          "name": "sent",
++          "type": "integer",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "skipped": {
++          "name": "skipped",
++          "type": "integer",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "failed": {
++          "name": "failed",
++          "type": "integer",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "feed_errors": {
++          "name": "feed_errors",
++          "type": "integer",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "note": {
++          "name": "note",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "notified_at": {
++          "name": "notified_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": false
++        }
++      },
++      "indexes": {
++        "news_runs_started_idx": {
++          "name": "news_runs_started_idx",
++          "columns": [
++            {
++              "expression": "started_at",
++              "isExpression": false,
++              "asc": true,
++              "nulls": "last"
++            }
++          ],
++          "isUnique": false,
++          "concurrently": false,
++          "method": "btree",
++          "with": {}
++        }
++      },
++      "foreignKeys": {},
++      "compositePrimaryKeys": {},
++      "uniqueConstraints": {},
++      "policies": {},
++      "checkConstraints": {},
++      "isRLSEnabled": false
++    },
++    "public.obsidian_block_rules": {
++      "name": "obsidian_block_rules",
++      "schema": "",
++      "columns": {
++        "id": {
++          "name": "id",
++          "type": "uuid",
++          "primaryKey": true,
++          "notNull": true,
++          "default": "uuidv7()"
++        },
++        "rule_id": {
++          "name": "rule_id",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "kind": {
++          "name": "kind",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "pattern": {
++          "name": "pattern",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "enabled": {
++          "name": "enabled",
++          "type": "boolean",
++          "primaryKey": false,
++          "notNull": true,
++          "default": true
++        },
++        "note": {
++          "name": "note",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "created_at": {
++          "name": "created_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "now()"
++        },
++        "updated_at": {
++          "name": "updated_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "now()"
++        }
++      },
++      "indexes": {},
++      "foreignKeys": {},
++      "compositePrimaryKeys": {},
++      "uniqueConstraints": {
++        "obsidian_block_rules_rule_id_unique": {
++          "name": "obsidian_block_rules_rule_id_unique",
++          "nullsNotDistinct": false,
++          "columns": [
++            "rule_id"
++          ]
++        }
++      },
++      "policies": {},
++      "checkConstraints": {
++        "obsidian_block_rules_kind_chk": {
++          "name": "obsidian_block_rules_kind_chk",
++          "value": "\"obsidian_block_rules\".\"kind\" IN ('folder', 'glob', 'ext')"
++        }
++      },
++      "isRLSEnabled": false
++    },
++    "public.obsidian_notes": {
++      "name": "obsidian_notes",
++      "schema": "",
++      "columns": {
++        "post_id": {
++          "name": "post_id",
++          "type": "uuid",
++          "primaryKey": true,
++          "notNull": true
++        },
++        "vault_path": {
++          "name": "vault_path",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "note_key": {
++          "name": "note_key",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "content_sha": {
++          "name": "content_sha",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "commit_sha": {
++          "name": "commit_sha",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "frontmatter": {
++          "name": "frontmatter",
++          "type": "jsonb",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "admin_overrides": {
++          "name": "admin_overrides",
++          "type": "jsonb",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "last_synced_at": {
++          "name": "last_synced_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": false
++        }
++      },
++      "indexes": {},
++      "foreignKeys": {
++        "obsidian_notes_post_id_posts_id_fk": {
++          "name": "obsidian_notes_post_id_posts_id_fk",
++          "tableFrom": "obsidian_notes",
++          "tableTo": "posts",
++          "columnsFrom": [
++            "post_id"
++          ],
++          "columnsTo": [
++            "id"
++          ],
++          "onDelete": "cascade",
++          "onUpdate": "no action"
++        }
++      },
++      "compositePrimaryKeys": {},
++      "uniqueConstraints": {
++        "obsidian_notes_vault_path_unique": {
++          "name": "obsidian_notes_vault_path_unique",
++          "nullsNotDistinct": false,
++          "columns": [
++            "vault_path"
++          ]
++        },
++        "obsidian_notes_note_key_unique": {
++          "name": "obsidian_notes_note_key_unique",
++          "nullsNotDistinct": false,
++          "columns": [
++            "note_key"
++          ]
++        }
++      },
++      "policies": {},
++      "checkConstraints": {},
++      "isRLSEnabled": false
++    },
++    "public.obsidian_state": {
++      "name": "obsidian_state",
++      "schema": "",
++      "columns": {
++        "id": {
++          "name": "id",
++          "type": "smallint",
++          "primaryKey": true,
++          "notNull": true,
++          "default": 1
++        },
++        "mode": {
++          "name": "mode",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "'off'"
++        },
++        "last_commit": {
++          "name": "last_commit",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "last_rules_hash": {
++          "name": "last_rules_hash",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "last_mode": {
++          "name": "last_mode",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "last_run_at": {
++          "name": "last_run_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "requested_at": {
++          "name": "requested_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "rerender_at": {
++          "name": "rerender_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "error": {
++          "name": "error",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "files": {
++          "name": "files",
++          "type": "jsonb",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "updated_at": {
++          "name": "updated_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "now()"
++        }
++      },
++      "indexes": {},
++      "foreignKeys": {},
++      "compositePrimaryKeys": {},
++      "uniqueConstraints": {},
++      "policies": {},
++      "checkConstraints": {
++        "obsidian_state_single_row": {
++          "name": "obsidian_state_single_row",
++          "value": "\"obsidian_state\".\"id\" = 1"
++        },
++        "obsidian_state_mode_chk": {
++          "name": "obsidian_state_mode_chk",
++          "value": "\"obsidian_state\".\"mode\" IN ('off', 'trial', 'live')"
++        }
++      },
++      "isRLSEnabled": false
++    },
++    "public.ops_actions": {
++      "name": "ops_actions",
++      "schema": "",
++      "columns": {
++        "id": {
++          "name": "id",
++          "type": "uuid",
++          "primaryKey": true,
++          "notNull": true,
++          "default": "uuidv7()"
++        },
++        "kind": {
++          "name": "kind",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "payload": {
++          "name": "payload",
++          "type": "jsonb",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "'{}'::jsonb"
++        },
++        "status": {
++          "name": "status",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "'queued'"
++        },
++        "requested_at": {
++          "name": "requested_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "now()"
++        },
++        "claimed_at": {
++          "name": "claimed_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "finished_at": {
++          "name": "finished_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "runner": {
++          "name": "runner",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "summary": {
++          "name": "summary",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        }
++      },
++      "indexes": {
++        "ops_actions_status_idx": {
++          "name": "ops_actions_status_idx",
++          "columns": [
++            {
++              "expression": "status",
++              "isExpression": false,
++              "asc": true,
++              "nulls": "last"
++            },
++            {
++              "expression": "requested_at",
++              "isExpression": false,
++              "asc": true,
++              "nulls": "last"
++            }
++          ],
++          "isUnique": false,
++          "concurrently": false,
++          "method": "btree",
++          "with": {}
++        }
++      },
++      "foreignKeys": {},
++      "compositePrimaryKeys": {},
++      "uniqueConstraints": {},
++      "policies": {},
++      "checkConstraints": {
++        "ops_actions_kind_chk": {
++          "name": "ops_actions_kind_chk",
++          "value": "\"ops_actions\".\"kind\" IN ('server_check', 'memo', 'news_now', 'refresh', 'company_decision')"
++        },
++        "ops_actions_status_chk": {
++          "name": "ops_actions_status_chk",
++          "value": "\"ops_actions\".\"status\" IN ('queued', 'running', 'done', 'failed')"
++        }
++      },
++      "isRLSEnabled": false
++    },
++    "public.ops_settings": {
++      "name": "ops_settings",
++      "schema": "",
++      "columns": {
++        "id": {
++          "name": "id",
++          "type": "smallint",
++          "primaryKey": true,
++          "notNull": true,
++          "default": 1
++        },
++        "probe_url": {
++          "name": "probe_url",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "updated_at": {
++          "name": "updated_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "now()"
++        }
++      },
++      "indexes": {},
++      "foreignKeys": {},
++      "compositePrimaryKeys": {},
++      "uniqueConstraints": {},
++      "policies": {},
++      "checkConstraints": {
++        "ops_settings_single_row": {
++          "name": "ops_settings_single_row",
++          "value": "\"ops_settings\".\"id\" = 1"
++        }
++      },
++      "isRLSEnabled": false
++    },
++    "public.ops_snapshots": {
++      "name": "ops_snapshots",
++      "schema": "",
++      "columns": {
++        "kind": {
++          "name": "kind",
++          "type": "text",
++          "primaryKey": true,
++          "notNull": true
++        },
++        "source": {
++          "name": "source",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "generated_at": {
++          "name": "generated_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "received_at": {
++          "name": "received_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "now()"
++        },
++        "data": {
++          "name": "data",
++          "type": "jsonb",
++          "primaryKey": false,
++          "notNull": true
++        }
++      },
++      "indexes": {},
++      "foreignKeys": {},
++      "compositePrimaryKeys": {},
++      "uniqueConstraints": {},
++      "policies": {},
++      "checkConstraints": {
++        "ops_snapshots_kind_chk": {
++          "name": "ops_snapshots_kind_chk",
++          "value": "\"ops_snapshots\".\"kind\" IN ('server', 'routines', 'vault', 'dev', 'notes', 'company')"
++        }
++      },
++      "isRLSEnabled": false
++    },
++    "public.post_media": {
++      "name": "post_media",
++      "schema": "",
++      "columns": {
++        "post_id": {
++          "name": "post_id",
++          "type": "uuid",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "media_id": {
++          "name": "media_id",
++          "type": "uuid",
++          "primaryKey": false,
++          "notNull": true
++        }
++      },
++      "indexes": {},
++      "foreignKeys": {
++        "post_media_post_id_posts_id_fk": {
++          "name": "post_media_post_id_posts_id_fk",
++          "tableFrom": "post_media",
++          "tableTo": "posts",
++          "columnsFrom": [
++            "post_id"
++          ],
++          "columnsTo": [
++            "id"
++          ],
++          "onDelete": "cascade",
++          "onUpdate": "no action"
++        },
++        "post_media_media_id_media_id_fk": {
++          "name": "post_media_media_id_media_id_fk",
++          "tableFrom": "post_media",
++          "tableTo": "media",
++          "columnsFrom": [
++            "media_id"
++          ],
++          "columnsTo": [
++            "id"
++          ],
++          "onDelete": "cascade",
++          "onUpdate": "no action"
++        }
++      },
++      "compositePrimaryKeys": {
++        "post_media_post_id_media_id_pk": {
++          "name": "post_media_post_id_media_id_pk",
++          "columns": [
++            "post_id",
++            "media_id"
++          ]
++        }
++      },
++      "uniqueConstraints": {},
++      "policies": {},
++      "checkConstraints": {},
++      "isRLSEnabled": false
++    },
++    "public.post_tags": {
++      "name": "post_tags",
++      "schema": "",
++      "columns": {
++        "post_id": {
++          "name": "post_id",
++          "type": "uuid",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "tag_id": {
++          "name": "tag_id",
++          "type": "uuid",
++          "primaryKey": false,
++          "notNull": true
++        }
++      },
++      "indexes": {
++        "post_tags_tag_idx": {
++          "name": "post_tags_tag_idx",
++          "columns": [
++            {
++              "expression": "tag_id",
++              "isExpression": false,
++              "asc": true,
++              "nulls": "last"
++            }
++          ],
++          "isUnique": false,
++          "concurrently": false,
++          "method": "btree",
++          "with": {}
++        }
++      },
++      "foreignKeys": {
++        "post_tags_post_id_posts_id_fk": {
++          "name": "post_tags_post_id_posts_id_fk",
++          "tableFrom": "post_tags",
++          "tableTo": "posts",
++          "columnsFrom": [
++            "post_id"
++          ],
++          "columnsTo": [
++            "id"
++          ],
++          "onDelete": "cascade",
++          "onUpdate": "no action"
++        },
++        "post_tags_tag_id_tags_id_fk": {
++          "name": "post_tags_tag_id_tags_id_fk",
++          "tableFrom": "post_tags",
++          "tableTo": "tags",
++          "columnsFrom": [
++            "tag_id"
++          ],
++          "columnsTo": [
++            "id"
++          ],
++          "onDelete": "cascade",
++          "onUpdate": "no action"
++        }
++      },
++      "compositePrimaryKeys": {
++        "post_tags_post_id_tag_id_pk": {
++          "name": "post_tags_post_id_tag_id_pk",
++          "columns": [
++            "post_id",
++            "tag_id"
++          ]
++        }
++      },
++      "uniqueConstraints": {},
++      "policies": {},
++      "checkConstraints": {},
++      "isRLSEnabled": false
++    },
++    "public.posts": {
++      "name": "posts",
++      "schema": "",
++      "columns": {
++        "id": {
++          "name": "id",
++          "type": "uuid",
++          "primaryKey": true,
++          "notNull": true,
++          "default": "uuidv7()"
++        },
++        "slug": {
++          "name": "slug",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "title": {
++          "name": "title",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "summary": {
++          "name": "summary",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "body_md": {
++          "name": "body_md",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "body_html": {
++          "name": "body_html",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "body_text": {
++          "name": "body_text",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "toc": {
++          "name": "toc",
++          "type": "jsonb",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "has_mermaid": {
++          "name": "has_mermaid",
++          "type": "boolean",
++          "primaryKey": false,
++          "notNull": true,
++          "default": false
++        },
++        "category_id": {
++          "name": "category_id",
++          "type": "uuid",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "source": {
++          "name": "source",
++          "type": "post_source",
++          "typeSchema": "public",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "status": {
++          "name": "status",
++          "type": "post_status",
++          "typeSchema": "public",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "'draft'"
++        },
++        "cover_media_id": {
++          "name": "cover_media_id",
++          "type": "uuid",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "published_at": {
++          "name": "published_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "updated_at_visible": {
++          "name": "updated_at_visible",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "reading_minutes": {
++          "name": "reading_minutes",
++          "type": "integer",
++          "primaryKey": false,
++          "notNull": true,
++          "default": 1
++        },
++        "search_doc": {
++          "name": "search_doc",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "''"
++        },
++        "created_at": {
++          "name": "created_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "now()"
++        },
++        "updated_at": {
++          "name": "updated_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "now()"
++        },
++        "deleted_at": {
++          "name": "deleted_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": false
++        }
++      },
++      "indexes": {
++        "posts_status_published_idx": {
++          "name": "posts_status_published_idx",
++          "columns": [
++            {
++              "expression": "status",
++              "isExpression": false,
++              "asc": true,
++              "nulls": "last"
++            },
++            {
++              "expression": "published_at",
++              "isExpression": false,
++              "asc": false,
++              "nulls": "last"
++            }
++          ],
++          "isUnique": false,
++          "concurrently": false,
++          "method": "btree",
++          "with": {}
++        },
++        "posts_category_idx": {
++          "name": "posts_category_idx",
++          "columns": [
++            {
++              "expression": "category_id",
++              "isExpression": false,
++              "asc": true,
++              "nulls": "last"
++            },
++            {
++              "expression": "status",
++              "isExpression": false,
++              "asc": true,
++              "nulls": "last"
++            },
++            {
++              "expression": "published_at",
++              "isExpression": false,
++              "asc": false,
++              "nulls": "last"
++            }
++          ],
++          "isUnique": false,
++          "concurrently": false,
++          "method": "btree",
++          "with": {}
++        },
++        "posts_source_idx": {
++          "name": "posts_source_idx",
++          "columns": [
++            {
++              "expression": "source",
++              "isExpression": false,
++              "asc": true,
++              "nulls": "last"
++            },
++            {
++              "expression": "status",
++              "isExpression": false,
++              "asc": true,
++              "nulls": "last"
++            }
++          ],
++          "isUnique": false,
++          "concurrently": false,
++          "method": "btree",
++          "with": {}
++        },
++        "posts_search_trgm": {
++          "name": "posts_search_trgm",
++          "columns": [
++            {
++              "expression": "\"search_doc\" gin_trgm_ops",
++              "asc": true,
++              "isExpression": true,
++              "nulls": "last"
++            }
++          ],
++          "isUnique": false,
++          "concurrently": false,
++          "method": "gin",
++          "with": {}
++        }
++      },
++      "foreignKeys": {
++        "posts_category_id_categories_id_fk": {
++          "name": "posts_category_id_categories_id_fk",
++          "tableFrom": "posts",
++          "tableTo": "categories",
++          "columnsFrom": [
++            "category_id"
++          ],
++          "columnsTo": [
++            "id"
++          ],
++          "onDelete": "restrict",
++          "onUpdate": "no action"
++        },
++        "posts_cover_media_id_media_id_fk": {
++          "name": "posts_cover_media_id_media_id_fk",
++          "tableFrom": "posts",
++          "tableTo": "media",
++          "columnsFrom": [
++            "cover_media_id"
++          ],
++          "columnsTo": [
++            "id"
++          ],
++          "onDelete": "set null",
++          "onUpdate": "no action"
++        }
++      },
++      "compositePrimaryKeys": {},
++      "uniqueConstraints": {
++        "posts_slug_unique": {
++          "name": "posts_slug_unique",
++          "nullsNotDistinct": false,
++          "columns": [
++            "slug"
++          ]
++        }
++      },
++      "policies": {},
++      "checkConstraints": {},
++      "isRLSEnabled": false
++    },
++    "public.server_links": {
++      "name": "server_links",
++      "schema": "",
++      "columns": {
++        "id": {
++          "name": "id",
++          "type": "uuid",
++          "primaryKey": true,
++          "notNull": true,
++          "default": "uuidv7()"
++        },
++        "group_id": {
++          "name": "group_id",
++          "type": "uuid",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "name": {
++          "name": "name",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "url": {
++          "name": "url",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "description": {
++          "name": "description",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "icon": {
++          "name": "icon",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "access": {
++          "name": "access",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "'vpn'"
++        },
++        "health_url": {
++          "name": "health_url",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "health_expect": {
++          "name": "health_expect",
++          "type": "integer",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "sort_order": {
++          "name": "sort_order",
++          "type": "integer",
++          "primaryKey": false,
++          "notNull": true,
++          "default": 0
++        },
++        "is_enabled": {
++          "name": "is_enabled",
++          "type": "boolean",
++          "primaryKey": false,
++          "notNull": true,
++          "default": true
++        },
++        "created_at": {
++          "name": "created_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "now()"
++        },
++        "updated_at": {
++          "name": "updated_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "now()"
++        }
++      },
++      "indexes": {},
++      "foreignKeys": {
++        "server_links_group_id_link_groups_id_fk": {
++          "name": "server_links_group_id_link_groups_id_fk",
++          "tableFrom": "server_links",
++          "tableTo": "link_groups",
++          "columnsFrom": [
++            "group_id"
++          ],
++          "columnsTo": [
++            "id"
++          ],
++          "onDelete": "restrict",
++          "onUpdate": "no action"
++        }
++      },
++      "compositePrimaryKeys": {},
++      "uniqueConstraints": {},
++      "policies": {},
++      "checkConstraints": {
++        "server_links_access_chk": {
++          "name": "server_links_access_chk",
++          "value": "\"server_links\".\"access\" IN ('lan', 'vpn', 'web')"
++        }
++      },
++      "isRLSEnabled": false
++    },
++    "public.sessions": {
++      "name": "sessions",
++      "schema": "",
++      "columns": {
++        "id_hash": {
++          "name": "id_hash",
++          "type": "text",
++          "primaryKey": true,
++          "notNull": true
++        },
++        "csrf_token": {
++          "name": "csrf_token",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "method": {
++          "name": "method",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "created_at": {
++          "name": "created_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "now()"
++        },
++        "last_seen_at": {
++          "name": "last_seen_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "now()"
++        },
++        "idle_expires_at": {
++          "name": "idle_expires_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "abs_expires_at": {
++          "name": "abs_expires_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "reauth_at": {
++          "name": "reauth_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "ip": {
++          "name": "ip",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "user_agent": {
++          "name": "user_agent",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "access_email": {
++          "name": "access_email",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "revoked_at": {
++          "name": "revoked_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": false
++        }
++      },
++      "indexes": {},
++      "foreignKeys": {},
++      "compositePrimaryKeys": {},
++      "uniqueConstraints": {},
++      "policies": {},
++      "checkConstraints": {},
++      "isRLSEnabled": false
++    },
++    "public.settings": {
++      "name": "settings",
++      "schema": "",
++      "columns": {
++        "key": {
++          "name": "key",
++          "type": "text",
++          "primaryKey": true,
++          "notNull": true
++        },
++        "value": {
++          "name": "value",
++          "type": "jsonb",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "updated_at": {
++          "name": "updated_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "now()"
++        }
++      },
++      "indexes": {},
++      "foreignKeys": {},
++      "compositePrimaryKeys": {},
++      "uniqueConstraints": {},
++      "policies": {},
++      "checkConstraints": {},
++      "isRLSEnabled": false
++    },
++    "public.slug_redirects": {
++      "name": "slug_redirects",
++      "schema": "",
++      "columns": {
++        "old_path": {
++          "name": "old_path",
++          "type": "text",
++          "primaryKey": true,
++          "notNull": true
++        },
++        "post_id": {
++          "name": "post_id",
++          "type": "uuid",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "target_path": {
++          "name": "target_path",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "created_at": {
++          "name": "created_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "now()"
++        }
++      },
++      "indexes": {},
++      "foreignKeys": {
++        "slug_redirects_post_id_posts_id_fk": {
++          "name": "slug_redirects_post_id_posts_id_fk",
++          "tableFrom": "slug_redirects",
++          "tableTo": "posts",
++          "columnsFrom": [
++            "post_id"
++          ],
++          "columnsTo": [
++            "id"
++          ],
++          "onDelete": "cascade",
++          "onUpdate": "no action"
++        }
++      },
++      "compositePrimaryKeys": {},
++      "uniqueConstraints": {},
++      "policies": {},
++      "checkConstraints": {},
++      "isRLSEnabled": false
++    },
++    "public.sync_allowances": {
++      "name": "sync_allowances",
++      "schema": "",
++      "columns": {
++        "vault_path": {
++          "name": "vault_path",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "fingerprint": {
++          "name": "fingerprint",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "allowed_at": {
++          "name": "allowed_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "now()"
++        }
++      },
++      "indexes": {},
++      "foreignKeys": {},
++      "compositePrimaryKeys": {
++        "sync_allowances_vault_path_fingerprint_pk": {
++          "name": "sync_allowances_vault_path_fingerprint_pk",
++          "columns": [
++            "vault_path",
++            "fingerprint"
++          ]
++        }
++      },
++      "uniqueConstraints": {},
++      "policies": {},
++      "checkConstraints": {},
++      "isRLSEnabled": false
++    },
++    "public.sync_runs": {
++      "name": "sync_runs",
++      "schema": "",
++      "columns": {
++        "id": {
++          "name": "id",
++          "type": "uuid",
++          "primaryKey": true,
++          "notNull": true,
++          "default": "uuidv7()"
++        },
++        "started_at": {
++          "name": "started_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "now()"
++        },
++        "finished_at": {
++          "name": "finished_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "trigger": {
++          "name": "trigger",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "mode": {
++          "name": "mode",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "from_commit": {
++          "name": "from_commit",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "to_commit": {
++          "name": "to_commit",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "status": {
++          "name": "status",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "'running'"
++        },
++        "counts": {
++          "name": "counts",
++          "type": "jsonb",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "skipped": {
++          "name": "skipped",
++          "type": "jsonb",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "error": {
++          "name": "error",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        }
++      },
++      "indexes": {
++        "sync_runs_started_idx": {
++          "name": "sync_runs_started_idx",
++          "columns": [
++            {
++              "expression": "started_at",
++              "isExpression": false,
++              "asc": false,
++              "nulls": "last"
++            }
++          ],
++          "isUnique": false,
++          "concurrently": false,
++          "method": "btree",
++          "with": {}
++        }
++      },
++      "foreignKeys": {},
++      "compositePrimaryKeys": {},
++      "uniqueConstraints": {},
++      "policies": {},
++      "checkConstraints": {},
++      "isRLSEnabled": false
++    },
++    "public.sync_warnings": {
++      "name": "sync_warnings",
++      "schema": "",
++      "columns": {
++        "id": {
++          "name": "id",
++          "type": "uuid",
++          "primaryKey": true,
++          "notNull": true,
++          "default": "uuidv7()"
++        },
++        "run_id": {
++          "name": "run_id",
++          "type": "uuid",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "vault_path": {
++          "name": "vault_path",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "rule": {
++          "name": "rule",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "line": {
++          "name": "line",
++          "type": "integer",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "excerpt_masked": {
++          "name": "excerpt_masked",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": false
++        },
++        "fingerprint": {
++          "name": "fingerprint",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "blocking": {
++          "name": "blocking",
++          "type": "boolean",
++          "primaryKey": false,
++          "notNull": true,
++          "default": false
++        },
++        "state": {
++          "name": "state",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "'open'"
++        },
++        "created_at": {
++          "name": "created_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "now()"
++        },
++        "last_seen_at": {
++          "name": "last_seen_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "now()"
++        },
++        "resolved_at": {
++          "name": "resolved_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": false
++        }
++      },
++      "indexes": {
++        "sync_warnings_state_idx": {
++          "name": "sync_warnings_state_idx",
++          "columns": [
++            {
++              "expression": "state",
++              "isExpression": false,
++              "asc": true,
++              "nulls": "last"
++            }
++          ],
++          "isUnique": false,
++          "concurrently": false,
++          "method": "btree",
++          "with": {}
++        }
++      },
++      "foreignKeys": {
++        "sync_warnings_run_id_sync_runs_id_fk": {
++          "name": "sync_warnings_run_id_sync_runs_id_fk",
++          "tableFrom": "sync_warnings",
++          "tableTo": "sync_runs",
++          "columnsFrom": [
++            "run_id"
++          ],
++          "columnsTo": [
++            "id"
++          ],
++          "onDelete": "set null",
++          "onUpdate": "no action"
++        }
++      },
++      "compositePrimaryKeys": {},
++      "uniqueConstraints": {
++        "sync_warnings_path_fp_uq": {
++          "name": "sync_warnings_path_fp_uq",
++          "nullsNotDistinct": false,
++          "columns": [
++            "vault_path",
++            "fingerprint"
++          ]
++        }
++      },
++      "policies": {},
++      "checkConstraints": {},
++      "isRLSEnabled": false
++    },
++    "public.tags": {
++      "name": "tags",
++      "schema": "",
++      "columns": {
++        "id": {
++          "name": "id",
++          "type": "uuid",
++          "primaryKey": true,
++          "notNull": true,
++          "default": "uuidv7()"
++        },
++        "slug": {
++          "name": "slug",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "name": {
++          "name": "name",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        }
++      },
++      "indexes": {},
++      "foreignKeys": {},
++      "compositePrimaryKeys": {},
++      "uniqueConstraints": {
++        "tags_slug_unique": {
++          "name": "tags_slug_unique",
++          "nullsNotDistinct": false,
++          "columns": [
++            "slug"
++          ]
++        }
++      },
++      "policies": {},
++      "checkConstraints": {},
++      "isRLSEnabled": false
++    },
++    "public.webauthn_credentials": {
++      "name": "webauthn_credentials",
++      "schema": "",
++      "columns": {
++        "id": {
++          "name": "id",
++          "type": "uuid",
++          "primaryKey": true,
++          "notNull": true,
++          "default": "uuidv7()"
++        },
++        "credential_id": {
++          "name": "credential_id",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "public_key": {
++          "name": "public_key",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "sign_count": {
++          "name": "sign_count",
++          "type": "bigint",
++          "primaryKey": false,
++          "notNull": true,
++          "default": 0
++        },
++        "transports": {
++          "name": "transports",
++          "type": "text[]",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "'{}'::text[]"
++        },
++        "name": {
++          "name": "name",
++          "type": "text",
++          "primaryKey": false,
++          "notNull": true
++        },
++        "created_at": {
++          "name": "created_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": true,
++          "default": "now()"
++        },
++        "last_used_at": {
++          "name": "last_used_at",
++          "type": "timestamp with time zone",
++          "primaryKey": false,
++          "notNull": false
++        }
++      },
++      "indexes": {},
++      "foreignKeys": {},
++      "compositePrimaryKeys": {},
++      "uniqueConstraints": {
++        "webauthn_credentials_credential_id_unique": {
++          "name": "webauthn_credentials_credential_id_unique",
++          "nullsNotDistinct": false,
++          "columns": [
++            "credential_id"
++          ]
++        }
++      },
++      "policies": {},
++      "checkConstraints": {},
++      "isRLSEnabled": false
++    }
++  },
++  "enums": {
++    "public.post_source": {
++      "name": "post_source",
++      "schema": "public",
++      "values": [
++        "manual",
++        "obsidian",
++        "openclaw"
++      ]
++    },
++    "public.post_status": {
++      "name": "post_status",
++      "schema": "public",
++      "values": [
++        "draft",
++        "published",
++        "hidden"
++      ]
++    }
++  },
++  "schemas": {},
++  "sequences": {},
++  "roles": {},
++  "policies": {},
++  "views": {},
++  "_meta": {
++    "columns": {},
++    "schemas": {},
++    "tables": {}
++  }
++}
+\ No newline at end of file
+diff --git a/packages/core/migrations/meta/_journal.json b/packages/core/migrations/meta/_journal.json
+index 5732118..3a2cc0d 100644
+--- a/packages/core/migrations/meta/_journal.json
++++ b/packages/core/migrations/meta/_journal.json
+@@ -218,6 +218,13 @@
+       "when": 1796291342403,
+       "tag": "0030_mac_test_approval_timestamp",
+       "breakpoints": true
++    },
++    {
++      "idx": 31,
++      "version": "7",
++      "when": 1796326125445,
++      "tag": "0031_mac_test_source_approval",
++      "breakpoints": true
+     }
+   ]
+ }
+\ No newline at end of file
+diff --git a/packages/core/src/ingest/index.ts b/packages/core/src/ingest/index.ts
+index f0d3d8e..b5a8762 100644
+--- a/packages/core/src/ingest/index.ts
++++ b/packages/core/src/ingest/index.ts
+@@ -192,28 +192,31 @@ export async function countRecentNews(hours = 24) {
+   return r.n as number;
+ }
+ 
+-export async function registerMacTest(app: string, request: string, token: string, owner: string, expires: string) {
+-  await sql()`INSERT INTO mac_test_requests (app, request, token_id, owner, expires_at)
+-    SELECT ${app}, ${request}, ${token}, ${owner}, ${expires}::timestamptz
++export async function registerMacTest(app: string, request: string, token: string, owner: string, expires: string, sourceSha256: string | null = null, changeSummary: string | null = null) {
++  await sql()`INSERT INTO mac_test_requests (app, request, token_id, owner, expires_at, source_sha256, change_summary)
++    SELECT ${app}, ${request}, ${token}, ${owner}, ${expires}::timestamptz, ${sourceSha256}::text, ${changeSummary}::text
+     WHERE ${expires}::timestamptz > clock_timestamp()
+     ON CONFLICT (request) DO NOTHING`;
+   const [row] = await sql()`SELECT request FROM mac_test_requests
+-    WHERE request=${request} AND app=${app} AND token_id=${token} AND owner=${owner}`;
++    WHERE request=${request} AND app=${app} AND token_id=${token} AND owner=${owner}
++      AND source_sha256 IS NOT DISTINCT FROM ${sourceSha256}::text
++      AND change_summary IS NOT DISTINCT FROM ${changeSummary}::text`;
+   return !!row;
+ }
+ 
+-export async function claimMacTest(app: string, request: string, token: string, idle: boolean) {
++export async function claimMacTest(app: string, request: string, token: string, idle: boolean, sourceSha256: string | null = null) {
+   return sql().begin(async tx => {
+     const [r] = await tx`SELECT state, expires_at, approved_at, expires_at <= clock_timestamp() AS expired,
+       notified_at <= clock_timestamp() - interval '30 minutes' AS unanswered
+-      FROM mac_test_requests WHERE app=${app} AND request=${request} AND token_id=${token} FOR UPDATE`;
++      FROM mac_test_requests WHERE app=${app} AND request=${request} AND token_id=${token}
++        AND source_sha256 IS NOT DISTINCT FROM ${sourceSha256}::text FOR UPDATE`;
+     if (!r) return null;
+     if (r.state === 'held') return { decision: 'hold' };
+     if (r.state === 'consumed') return { decision: 'consumed' };
+     if (r.expired) return { decision: 'expired' };
+-    if (r.state !== 'approved' && !(r.unanswered && idle)) return { decision: 'wait' };
++    if (r.state !== 'approved' && !(sourceSha256 === null && r.unanswered && idle)) return { decision: 'wait' };
+     await tx`UPDATE mac_test_requests SET state='consumed' WHERE request=${request}`;
+-    return { decision: 'run', request, expiresAt: new Date(r.expires_at).toISOString(),
++    return { decision: 'run', request, ...(sourceSha256 ? { sourceSha256 } : {}), expiresAt: new Date(r.expires_at).toISOString(),
+       authorization: r.state === 'approved' ? 'discord' : 'idle',
+       approvedAt: r.approved_at ? new Date(r.approved_at).toISOString() : null };
+   });
+diff --git a/packages/core/src/schema.ts b/packages/core/src/schema.ts
+index f62daaf..7c14231 100644
+--- a/packages/core/src/schema.ts
++++ b/packages/core/src/schema.ts
+@@ -505,6 +505,11 @@ export const macTestRequests = pgTable('mac_test_requests', {
+   expiresAt: ts('expires_at').notNull(),
+   notifiedAt: ts('notified_at'),
+   approvedAt: ts('approved_at'),
++  sourceSha256: text('source_sha256'),
++  changeSummary: text('change_summary'),
+ }, (t) => [
++  check('mac_test_source_pair', sql`(${t.sourceSha256} IS NULL AND ${t.changeSummary} IS NULL) OR
++    (${t.sourceSha256} IS NOT NULL AND ${t.changeSummary} IS NOT NULL AND
++    ${t.sourceSha256} ~ '^[a-f0-9]{64}$' AND char_length(${t.changeSummary}) BETWEEN 1 AND 500)`),
+   check('mac_test_state', sql`${t.state} IN ('pending','held','approved','consumed')`),
+ ]);
+diff --git a/packages/core/src/worker/index.ts b/packages/core/src/worker/index.ts
+index bfdad09..653ce7c 100644
+--- a/packages/core/src/worker/index.ts
++++ b/packages/core/src/worker/index.ts
+@@ -113,12 +113,12 @@ export async function pruneHealth(days = 7) {
+ export * from './obsidian.ts';
+ 
+ /** Lock the request through notification and start the silence timer only on successful delivery. */
+-export async function notifyNextMacTest(send: (app: string, request: string) => Promise<void>) {
++export async function notifyNextMacTest(send: (app: string, request: string, hash: string | null, summary: string | null) => Promise<void>) {
+   await getSql().begin(async tx => {
+-    const [r] = await tx`SELECT request, app FROM mac_test_requests WHERE notified_at IS NULL
++    const [r] = await tx`SELECT request, app, source_sha256, change_summary FROM mac_test_requests WHERE notified_at IS NULL
+       AND state='pending' AND expires_at>now() ORDER BY expires_at LIMIT 1 FOR UPDATE SKIP LOCKED`;
+     if (!r) return;
+-    await send(r.app, r.request);
++    await send(r.app, r.request, r.source_sha256, r.change_summary);
+     await tx`UPDATE mac_test_requests SET notified_at=clock_timestamp() WHERE request=${r.request}`;
+   });
+ }
