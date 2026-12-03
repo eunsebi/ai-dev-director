@@ -51,8 +51,11 @@ The Mac scheduler runs `python3 deploy/apps-director/mac_test.py tick <config.js
 once per interval, with the Director checkout on `PYTHONPATH`. Use a dedicated
 low-privilege Mac build account without development signing keys or personal
 credentials. The config is local and specifies `state` (absolute 0700 directory),
-`ssh_host` (restricted SSH profile), `approval_origin` (HTTPS),
-`approval_token_file` and `apps`. Each entry under `apps` sets `source`
+`ssh_host` (restricted SSH profile), optional `ssh_config`, and `apps`.
+Set `approval_settings_plist` to the existing Mac Director settings file to
+read the approval origin and token in place. A standalone setup may specify
+`approval_origin` (HTTPS) and `approval_token_file` instead.
+Each entry under `apps` sets `source`
 (allowed paths), `command` (local absolute executable with fixed arguments),
 and optionally `timeout` (seconds).
 

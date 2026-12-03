@@ -5,6 +5,8 @@ import base64
 import fcntl
 import json
 import os
+import plistlib
+import subprocess
 import sys
 import tempfile
 import zipfile
@@ -51,11 +53,12 @@ def mailbox_call(root, message):
     raise ValueError("invalid action")
 
 
-def ssh_call(host, message):
-    import subprocess
-
+def ssh_call(host, message, config_path=None):
+    cli = ["/usr/bin/ssh"]
+    if config_path:
+        cli.extend(["-F", config_path])
     reply = subprocess.run(
-        ["/usr/bin/ssh", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oConnectTimeout=5", "--",
+        [*cli, "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oConnectTimeout=5", "--",
          host, MAILBOX_COMMAND],
         input=json.dumps(message).encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=35,
         check=True,
@@ -148,26 +151,40 @@ def receive_one(manifest, apps, state, trial, call):
     return decision
 
 
+def approval_settings(config):
+    if "approval_settings_plist" in config:
+        with Path(config["approval_settings_plist"]).open("rb") as stream:
+            existing = plistlib.load(stream)["EnvironmentVariables"]
+        origin, token = existing["APPS_MAC_INGEST"], existing["APPS_MAC_TOKEN"]
+    else:
+        origin = config["approval_origin"]
+        token = Path(config["approval_token_file"]).read_text().strip()
+    parsed = urlsplit(origin)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError("trusted HTTPS approval origin required")
+    if not isinstance(token, str) or not token:
+        raise ValueError("Mac approval credential missing")
+    return origin, token
+
+
 def tick(config):
     state = Path(config["state"])
     if not state.is_absolute() or state.is_symlink() or state.stat().st_mode & 0o077:
         raise ValueError("private Mac state directory required")
-    origin = urlsplit(config["approval_origin"])
-    if origin.scheme != "https" or not origin.hostname or origin.username or origin.password:
-        raise ValueError("trusted HTTPS approval origin required")
     with (state / "tick.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
-        token = Path(config["approval_token_file"]).read_text().strip()
-        trial = TrialRunner(config["approval_origin"], token, state / "consumed.sqlite3")
         def call(message):
-            return ssh_call(config["ssh_host"], message)
+            return ssh_call(config["ssh_host"], message, config.get("ssh_config"))
 
-        manifests = call({"action": "list"})
-        if manifests:
-            trial.require_source_approval()
+        manifests = [item for item in call({"action": "list"}) if item["app"] in config["apps"]]
+        if not manifests:
+            return
+        origin, token = approval_settings(config)
+        trial = TrialRunner(origin, token, state / "consumed.sqlite3")
+        trial.require_source_approval()
         for manifest in manifests:
             try:
                 decision = receive_one(manifest, config["apps"], state, trial, call)
@@ -185,7 +202,10 @@ def main():
     args = parser.parse_args()
     os.umask(0o077)
     if args.mode == "tick":
-        tick(read_json(args.path))
+        try:
+            tick(read_json(args.path))
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            parser.exit(2, "Mac 시험 예약을 확인하세요.\n")
     else:
         if os.environ.get("SSH_ORIGINAL_COMMAND") != MAILBOX_COMMAND:
             parser.exit(2, "mailbox command required\n")
