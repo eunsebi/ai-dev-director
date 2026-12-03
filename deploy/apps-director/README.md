@@ -42,7 +42,8 @@ credential patterns. The Mac rechecks the bundle and enforces its own allowlist.
 Use a dedicated SSH credential restricted to the mailbox command, with
 forwarding, terminal access and arbitrary commands disabled. The forced command
 invokes `PYTHONPATH=<Director checkout> python3 <checkout>/deploy/apps-director/mac_test.py mailbox <mailbox>`
-as the mailbox owner. The Mac verifies its pinned SSH host key. Keep this
+as the mailbox owner. The receiver requires the exact SSH command `mac-mailbox-v1`.
+The Mac verifies its pinned SSH host key. Keep this
 credential and the existing approval token on the Mac. The token file must
 contain only the bearer value and stay private.
 

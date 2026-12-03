@@ -17,6 +17,8 @@ from core.apps_mac_exchange import (
 )
 from core.apps_mac_runner import TrialRunner
 
+MAILBOX_COMMAND = "mac-mailbox-v1"
+
 
 def mailbox_call(root, message):
     action = message["action"]
@@ -53,7 +55,8 @@ def ssh_call(host, message):
     import subprocess
 
     reply = subprocess.run(
-        ["/usr/bin/ssh", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oConnectTimeout=5", "--", host],
+        ["/usr/bin/ssh", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oConnectTimeout=5", "--",
+         host, MAILBOX_COMMAND],
         input=json.dumps(message).encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=35,
         check=True,
     ).stdout
@@ -184,10 +187,16 @@ def main():
     if args.mode == "tick":
         tick(read_json(args.path))
     else:
+        if os.environ.get("SSH_ORIGINAL_COMMAND") != MAILBOX_COMMAND:
+            parser.exit(2, "mailbox command required\n")
         payload = sys.stdin.buffer.read(MAX_MESSAGE + 1)
         if len(payload) > MAX_MESSAGE:
-            raise ValueError("oversized request")
-        print(json.dumps(mailbox_call(args.path, json.loads(payload)), ensure_ascii=False))
+            parser.exit(2, "oversized mailbox request\n")
+        try:
+            response = mailbox_call(args.path, json.loads(payload))
+        except (KeyError, OSError, TypeError, ValueError):
+            parser.exit(2, "invalid mailbox request\n")
+        print(json.dumps(response, ensure_ascii=False))
 
 
 if __name__ == "__main__":
