@@ -82,7 +82,7 @@ class ProposalBuilder(AntigravityBuilder):
 
     def get_provenance(self, exit_code=0):
         return super().get_provenance(exit_code).model_copy(update={
-            'provider': self.provider, 'runtime': self.agent_family + '-cli'})
+            'provider': self.provider, 'runtime': self.agent_family + '-cli', 'model': self.agent_family + '-cli'})
 
     def run(self, order, worktree_path, builder_fn=None):
         if builder_fn is not None:

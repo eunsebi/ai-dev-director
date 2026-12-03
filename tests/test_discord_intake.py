@@ -165,3 +165,37 @@ def test_files_read_search_are_read_only_and_filtered(env):
         assert code != 0 and not res["ok"], bad
     code, res = ssh(env, "search eodiya 반경")
     assert code == 0 and any(h.startswith("App.swift:1:") for h in res["hits"]) and not any("CLAUDE" in h for h in res["hits"])
+
+
+def test_apps_profile_reaches_manual_mission_start(env):
+    from core import discord_intake
+
+    data = {"request": "가짜 앱 시험 문구를 확인해줘", "from": "paperCode Apps", "profile": "unsupported"}
+    assert ssh(env, "submit eodiya", json.dumps(data))[0] != 0
+    data["profile"] = "quick"
+    code, result = ssh(env, "submit eodiya", json.dumps(data))
+    assert code == 0
+    ident = result["id"]
+    assert discord_intake.load(ident)["status"] == "waiting"
+    calls = []
+    discord_intake.start(ident, lambda *args, **options: calls.append(options) or {"status": "started"})
+    assert calls == [{"source": "apps:eodiya", "profile": "quick", "request_id": ident}]
+
+
+def test_only_same_host_non_browser_can_request_codex_probe(http_server, monkeypatch):
+    import dashboard_server
+    from core import subscription_limits
+
+    calls = []
+    monkeypatch.setattr(dashboard_server, "load_config", lambda: {})
+    monkeypatch.setattr(subscription_limits, "snapshot", lambda config: {"providers": {"OPENAI": {}}})
+    monkeypatch.setattr(subscription_limits, "codex_limits_watched",
+                        lambda age, retry_minutes: calls.append((age, retry_minutes)) or {"probing": True})
+    assert req(http_server, "GET", "/ops/limits")[0] == 200
+    assert req(http_server, "GET", "/ops/limits", headers={
+        "X-Director-Codex-Probe": "1", "Sec-Fetch-Site": "same-origin"})[0] == 200
+    assert calls == []
+    code, value = req(http_server, "GET", "/ops/limits", headers={"X-Director-Codex-Probe": "1"})
+    assert code == 200
+    assert calls == [(60, 10)]
+    assert value["providers"]["OPENAI"]["probing"] is True

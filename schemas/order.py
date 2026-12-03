@@ -34,6 +34,7 @@ class OrderSchema(BaseModel):
         default=None,
         description="Optional additional context or architectural instructions"
     )
+    apps_trial: Optional[dict] = Field(default=None, description="Director-recorded Apps verification and Mac authorization evidence")
     risk_level: Literal["LOW", "MEDIUM", "HIGH"] = Field(
         default="LOW",
         description="HEAD's risk assessment of the change; HIGH always requires human approval"

@@ -108,9 +108,21 @@ class CompanionHandler(d.DashboardHandler):
             return self._send_json({'roles': current(d.load_config()), 'csrf': self.server.bridge_token})
         if path == '/ops/limits':
             # fork 2026-11-07: subscription windows per AI for the stage workload panel (see core/subscription_limits)
-            from core.subscription_limits import snapshot
+            from core.subscription_limits import snapshot, codex_limits_watched
             try:
-                return self._send_json(snapshot(d.load_config()))
+                config = d.load_config()
+                if (self.headers.get('X-Director-Codex-Probe') == '1'
+                        and self.client_address[0] in ('127.0.0.1', '::1')
+                        and self.headers.get('Host', '').lower() in {
+                            f"{host}:{self.server.server_address[1]}" for host in d.ALLOWED_HOSTNAMES
+                        }
+                        and not self.headers.get('Origin') and not self.headers.get('Sec-Fetch-Site')):
+                    # Explicit same-host Apps request; use the shared rate-limited background probe.
+                    entry = codex_limits_watched(60, retry_minutes=10)
+                    limits = snapshot(config)
+                    limits["providers"]["OPENAI"] = entry
+                    return self._send_json(limits)
+                return self._send_json(snapshot(config))
             except Exception as exc:
                 return self._send_json({'error': str(exc)[:300]}, 500)
         if path == '/ops/projects':

@@ -75,7 +75,7 @@ def mission_info(mid):
     result = last.get("result") or {}
     return {"independent_review": result.get("review_verdict"), "step_state": result.get("final_state"),
             "mission_id": mid, "status": m.get("status"), "steps": len(steps), "last_step": {k: last.get(k) for k in ("title", "state", "verdict") if last.get(k)},
-            "blocked_reason": (m.get("blocked_reason") or "")[:300] or None, "updated_at": m.get("updated_at")}
+            "blocked_reason": (m.get("blocked_reason") or "")[:1500] or None, "updated_at": m.get("updated_at")}
 
 
 def submit(project):
@@ -97,6 +97,9 @@ def submit(project):
         out({"ok": False, "error": "요청은 5~4000자여야 합니다"}, 2)
     if SECRET.search(text):
         out({"ok": False, "error": "비밀값(토큰·비밀번호 등)으로 보이는 내용이 있어 받지 않았습니다"}, 2)
+    profile = body.get("profile") if sender == "paperCode Apps" else None
+    if profile is not None and profile not in ("quick", "standard", "deep"):
+        out({"ok": False, "error": "Apps profile: quick, standard 또는 deep 필요"}, 2)
     all_items = items()
     # 같은 요청을 한 번 더 보내면(재시도 등) 새로 만들지 않고 기다리는 접수 번호를 돌려준다
     same = next((i for i in all_items if (i.get("status") == "waiting" or sender == i.get("from") == "paperCode Apps") and i.get("project") == project and i.get("request") == text), None)
@@ -111,6 +114,8 @@ def submit(project):
     ident = f"REQ-{datetime.now():%Y%m%d%H%M%S}-{secrets.token_hex(3)}"
     item = {"id": ident, "project": project, "project_path": str(Path(proj["path"]).resolve()), "request": text, "from": sender or None,
             "received_at": datetime.now().isoformat(timespec="seconds"), "status": "waiting", "via": "openclaw-vm"}
+    if profile is not None:
+        item["profile"] = profile
     INTAKE.mkdir(parents=True, exist_ok=True)
     tmp = INTAKE / f"{ident}.tmp"
     tmp.write_text(json.dumps(item, ensure_ascii=False, indent=2), encoding="utf-8")

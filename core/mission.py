@@ -199,7 +199,10 @@ class MissionRunner:
         app = apps_flow.project(mission)
         orch = self.factory()
         if app:
-            orch.config.update(apps_mission=True, manual_roles=True)
+            command = apps_flow.verification_command(app, mission["project_path"])
+            if not command:
+                return self._finish(mission, "BLOCKED", blocked="검증 명령 미지정")
+            orch.config.update(apps_mission=True, manual_roles=True, apps_verification_command=command)
         knobs = autopilot.profile_overrides(orch.config, mission.get("profile"))
         if knobs:                                              # the profile's budgets apply to every run of this mission
             orch.config.setdefault("autonomy", {}).update({k: v for k, v in knobs.items() if k != "max_steps"})
@@ -228,6 +231,12 @@ class MissionRunner:
                 self._execute(orch, mission, step)
             mission.pop("apps_mac_wait", None)
             step["result"] = self._evidence(orch, step["run_id"])
+            if step.get("mac_authorization"):
+                step["result"]["mac_trial"] = {
+                    **step["mac_authorization"],
+                    "execution_result": step["result"]["final_state"],
+                    "test_counts": step["result"]["tests"],
+                }
             self.store.save(mission)
             r = step["result"]
             self.notify(f"[미션 {step['index']}/{total}] 결과 {r['final_state']} - "
@@ -344,12 +353,19 @@ class MissionRunner:
         row = orch.sm.get_run(rid) if rid else None
         if row and row["current_state"] in TERMINAL_STATES:
             return
+        if orch.config.get("apps_mission"):
+            evidence = {"command": orch.config["apps_verification_command"],
+                        "authorization": step.get("mac_authorization")}
+            if rid:
+                orch._save_json(rid, "apps_trial.json", evidence)
         if row and row["current_state"] != State.IDLE:
             orch.resume(rid)                              # interrupted mid-pipeline (e.g. reboot)
             return
         if not rid:
             rid = orch.reserve_run_id(project, order.goal)
             step["run_id"] = rid
+            if orch.config.get("apps_mission"):
+                orch._save_json(rid, "apps_trial.json", evidence)
             orch._save_json(rid, "mission_base.json", {"mission_id": mission["mission_id"],
                                                         "base_worktree": mission.get("base_worktree")})
             self.store.save(mission)
@@ -389,6 +405,8 @@ class MissionRunner:
             context = orch._read_project_context(where)
         except Exception:
             context = {"project_path": where}
+        if orch.config.get("apps_mission"):
+            context["apps_verification_command"] = orch.config["apps_verification_command"]
         last_run = mission["steps"][-1].get("run_id") or mission["mission_id"]
         from core import usage
         usage.set_context(stage="MISSION_PLANNING", run_id=None)

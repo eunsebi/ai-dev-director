@@ -218,7 +218,7 @@ def probe_codex() -> None:
 _codex_probe = {"running": False, "last": 0.0}
 
 
-def codex_limits_watched(probe_minutes: Any) -> Dict[str, Any]:
+def codex_limits_watched(probe_minutes: Any, retry_minutes=None) -> Dict[str, Any]:
     """콘솔 한도 묶음용 Codex 기록. `subscription_limits.codex_probe_minutes`(기본 0=끔)를 켜면, 기록이 그보다 오래됐거나
     5시간·주간 창이 없을 때 그 간격에 한 번만 백그라운드로 짧게 확인한다. 회사 Apps 결재 처리기는 이 묶음이 1시간 안의
     기록이어야 Director 접수를 보낸다(2026-12-03, 기록이 낡으면 접수가 계속 대기하던 문제)."""
@@ -230,9 +230,11 @@ def codex_limits_watched(probe_minutes: Any) -> Dict[str, Any]:
     if minutes <= 0:
         return entry
     now = _now()
-    stale = not entry.get("windows") or now - float(entry.get("checked_at") or 0) >= minutes * 60
+    windows = {w.get("label"): w for w in entry.get("windows", [])}
+    stale = (now - float(entry.get("checked_at") or 0) >= minutes * 60
+             or any((windows.get(label, {}).get("resets_at") or 0) <= now for label in ("5시간", "주간")))
     with _lock:
-        start = stale and not _codex_probe["running"] and now - _codex_probe["last"] >= minutes * 60
+        start = stale and not _codex_probe["running"] and now - _codex_probe["last"] >= (retry_minutes or minutes) * 60
         if start:
             _codex_probe.update(running=True, last=now)
 

@@ -392,6 +392,8 @@ class Orchestrator:
         return self._build_run_summary(run_id, scope_violations=violations if violations is not None else [details])
 
     def _verification_cmds(self):
+        if self.config.get("apps_mission"):
+            return None, self.config["apps_verification_command"], None
         v = self.config.get("verification", {}) or {}
         return v.get("build_command"), v.get("test_command"), v.get("lint_command")
 
@@ -407,6 +409,7 @@ class Orchestrator:
                     setattr(order, field, getattr(fixed, field))
                 logger.info("[HEAD proxy] ORDER auto-repair: " + "; ".join(notes))
                 self.sm.log_audit(run_id, "ORCHESTRATOR", "ORDER_AUTOREPAIR", "; ".join(notes))
+        order.apps_trial = self._load_json(run_id, "apps_trial.json") if self.config.get("apps_mission") else None
         cap_notes = self.apply_safety_caps(order)
         if cap_notes:
             logger.warning(f"[Safety Cap] {'; '.join(cap_notes)}")
@@ -451,7 +454,7 @@ class Orchestrator:
                 return None, self._stop(run_id, State.HUMAN_REQUIRED, msg, logger, provenance_records, "BASELINE_MISSING")
             build_cmd, test_cmd, lint_cmd = self._verification_cmds()
             logger.info("[Baseline Gate] Running tests on clean worktree before builder execution...")
-            if self.config.get('bootstrap', {}).get('enabled') and (test_cmd == 'python -m pytest tests/' or isinstance(test_cmd, list) and test_cmd[1:] == ['-m', 'pytest', 'tests/']):
+            if not self.config.get('apps_mission') and self.config.get('bootstrap', {}).get('enabled') and (test_cmd == 'python -m pytest tests/' or isinstance(test_cmd, list) and test_cmd[1:] == ['-m', 'pytest', 'tests/']):
                 from core.bootstrap import bootstrap_tests
                 created = bootstrap_tests(worktree_path)
                 if created:
@@ -1466,7 +1469,7 @@ class Orchestrator:
         milestones build on the previous PASSED step). The user's project is never modified either way.
         """
         proj_path = str(Path(project_path).resolve())
-        if self.config.get('bootstrap', {}).get('enabled'):
+        if not self.config.get("apps_mission") and self.config.get('bootstrap', {}).get('enabled'):
             from core.bootstrap import prepare_project, configure_runtime
             proj_path = prepare_project(proj_path)
             self.config = configure_runtime(self.config, proj_path)
@@ -1855,7 +1858,10 @@ class Orchestrator:
             }
 
         project_path = run["project_path"]
-        if self.config.get('bootstrap', {}).get('enabled'):
+        trial = self._load_json(run_id, "apps_trial.json")
+        if trial:
+            self.config.update(apps_mission=True, manual_roles=True, apps_verification_command=trial["command"])
+        if not self.config.get("apps_mission") and self.config.get('bootstrap', {}).get('enabled'):
             from core.bootstrap import configure_runtime
             self.config = configure_runtime(self.config, project_path)
         worktree_path = run["worktree_path"]

@@ -15,6 +15,18 @@ def project(mission):
     return source[5:] if re.fullmatch(r"apps:[a-z][a-z0-9-]{0,29}", source) else None
 
 
+def verification_command(app, path):
+    from core.discord_intake import projects
+    from pathlib import Path
+    entry = projects().get(app) or {}
+    command = entry.get("verification_command")
+    if (entry.get("path") and Path(entry["path"]).resolve() == Path(path).resolve()
+            and isinstance(command, list) and command
+            and all(isinstance(arg, str) and arg.strip() and "\x00" not in arg for arg in command)):
+        return command
+    return None
+
+
 def fresh(item, now):
     checked = item.get("checked_at")
     return (isinstance(checked, (int, float)) and 0 <= now - checked <= 3600 and bool(item.get("windows"))
@@ -35,6 +47,7 @@ def hold(config):
             from core import subscription_limits
             subscription_limits.probe_codex()
             snapshot["providers"]["OPENAI"] = subscription_limits.codex_limits()
+            now = time.time()
         for name in ("ANTHROPIC", "OPENAI"):
             item = snapshot["providers"][name]
             if (item.get("error") or item.get("status") not in ("allowed", "allowed_warning")
@@ -73,6 +86,10 @@ def mac_step(app, step, save, execute):
         request = step["mac_request"]
         args = (app, request["id"], datetime.fromisoformat(request["expires"]))
         runner.request(*args)
-        return runner.claim(*args, idle, execute)
+        def record(evidence):
+            step["mac_authorization"] = evidence
+            save()
+
+        return runner.claim(*args, idle, execute, record=record)
     except (KeyError, ValueError, OSError, subprocess.SubprocessError):
         return "승인 서비스 확인 필요"

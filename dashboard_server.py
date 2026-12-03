@@ -912,8 +912,12 @@ def start_goal_mission(project_path: str, goal: str, profile: Optional[str] = No
     except Exception as e:
         return {"status": "rejected", "error": str(e)[:300]}
     from core import apps_flow
-    if apps_flow.project({"source": source}):
+    app = apps_flow.project({"source": source})
+    if app:
         auto_apply = "off"
+        command = apps_flow.verification_command(app, project_path)
+        if not command:
+            return {"status": "blocked", "error": "검증 명령 미지정"}
         reason = apps_flow.hold(orch.config)
         if reason:
             return {"status": "blocked", "error": reason}
@@ -923,6 +927,9 @@ def start_goal_mission(project_path: str, goal: str, profile: Optional[str] = No
     try:
         previous = latest_deliverable(project_path) if autopilot.enabled(orch.config) else None
         project_context = orch._read_project_context(previous or project_path)
+        if app:
+            project_context["apps_verification_command"] = command
+            project_context["mac_trial"] = "Director requests Mac execution authorization after planning, before each step."
         if previous:
             project_context["note"] = "Continuing from the latest mission deliverable (isolated worktree) of this project; the listed files already exist there."
         from core import usage

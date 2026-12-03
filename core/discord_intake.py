@@ -26,15 +26,18 @@ def projects_file() -> Path:
     return Path(os.environ.get("DIRECTOR_INTAKE_PROJECTS") or (Path.home() / ".config" / "director-intake" / "projects.json"))
 
 
-def projects() -> Dict[str, Dict[str, str]]:
+def projects() -> Dict[str, Dict[str, Any]]:
     try:
         raw = json.loads(projects_file().read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     out = {}
-    for key, v in (raw or {}).items():
+    if not isinstance(raw, dict):
+        return out
+    for key, v in raw.items():
         if re.fullmatch(r"[a-z0-9-]{1,30}", str(key)) and isinstance(v, dict) and v.get("path"):
-            out[key] = {"path": str(v["path"]), "name": str(v.get("name") or key)}
+            out[key] = {"path": str(v["path"]), "name": str(v.get("name") or key),
+                        "verification_command": v.get("verification_command")}
     return out
 
 
@@ -81,7 +84,8 @@ def start(ident: str, start_goal_mission: Callable[..., dict]) -> dict:
         raise ValueError("허용 목록에 없는 프로젝트입니다")
     goal = str(item.get("request", "")).strip()
     source = "apps:" + item["project"] if item.get("from") == "paperCode Apps" else "discord"
-    result = start_goal_mission(proj["path"], goal, source=source, request_id=ident)
+    options = {"profile": item["profile"]} if source.startswith("apps:") and "profile" in item else {}
+    result = start_goal_mission(proj["path"], goal, source=source, request_id=ident, **options)
     item["last_result"] = {k: result.get(k) for k in ("status", "error", "message", "mission_id", "run_id") if result.get(k)}
     if result.get("status") in STARTED:
         item["status"] = "started"

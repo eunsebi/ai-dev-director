@@ -38,7 +38,7 @@ class TrialRunner:
         if reply.get("request") != str(request_id):
             raise ValueError("unexpected request confirmation")
 
-    def claim(self, app, request_id, expires, check_idle, execute):
+    def claim(self, app, request_id, expires, check_idle, execute, record=None):
         # The server owns expiry: an explicit hold survives the original deadline.
         with sqlite3.connect(self.database) as db:
             if db.execute("SELECT 1 FROM consumed WHERE request=?", (str(request_id),)).fetchone():
@@ -62,5 +62,18 @@ class TrialRunner:
             inserted = db.execute("INSERT OR IGNORE INTO consumed VALUES (?)", (str(request_id),)).rowcount
         if not inserted:
             return "consumed"
+        if record:
+            authorization = reply.get("authorization")
+            if authorization not in ("discord", "idle"):
+                authorization = "unspecified"
+            approved = None
+            if authorization == "discord" and isinstance(reply.get("approvedAt"), str):
+                try:
+                    stamp = datetime.fromisoformat(reply["approvedAt"].replace("Z", "+00:00"))
+                    if stamp.tzinfo is not None:
+                        approved = stamp.astimezone(timezone.utc).isoformat()
+                except ValueError:
+                    pass
+            record({"request": str(request_id), "authorization": authorization, "approved_at": approved})
         execute()
         return "run"
