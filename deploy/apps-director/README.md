@@ -79,5 +79,6 @@ revision `c704c86`. It adds source-bound approval metadata to the existing
 requests and includes the pending migration. Apply and verify the patch in a
 PaperCode checkout. Deploy the migration and the updated Discord worker before
 enabling `MAC_TEST_SOURCE_APPROVAL=1` on the updated ingest app. The Mac checks
-the capability before submitting requests. Existing approval requests without
+the capability through `POST /v1/mac-test/request` with a body containing only
+`sourceApproval: true`. The probe does not register a request. Existing approval requests without
 source metadata keep their current behavior.

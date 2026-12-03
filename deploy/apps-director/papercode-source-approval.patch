@@ -1,14 +1,20 @@
 diff --git a/apps/ingest/src/app.ts b/apps/ingest/src/app.ts
-index 19dac0c..cdc1534 100644
+index 19dac0c..d801f4f 100644
 --- a/apps/ingest/src/app.ts
 +++ b/apps/ingest/src/app.ts
-@@ -102,14 +102,22 @@ async function authenticate(req: IncomingMessage, scope: string): Promise<Ingest
+@@ -101,15 +101,27 @@ async function authenticate(req: IncomingMessage, scope: string): Promise<Ingest
+   return token;
  }
  
- async function handleMacTest(path: string, body: Record<string, unknown>, token: string) {
+-async function handleMacTest(path: string, body: Record<string, unknown>, token: string) {
 -  const { app, request, idle, expiresAt } = body;
++function isMacTestSourceProbe(path: string, body: Record<string, unknown>) {
++  return path === '/v1/mac-test/request' && body.sourceApproval === true && Object.keys(body).length === 1;
++}
++
++export async function handleMacTest(path: string, body: Record<string, unknown>, token: string) {
 +  const sourceApproval = process.env.MAC_TEST_SOURCE_APPROVAL === '1';
-+  if (path.endsWith('/capabilities')) {
++  if (isMacTestSourceProbe(path, body)) {
 +    return { status: 200, body: { sourceApproval: sourceApproval ? 1 : 0 } };
 +  }
 +  const { app, request, idle, expiresAt, sourceSha256, changeSummary } = body;
@@ -27,7 +33,7 @@ index 19dac0c..cdc1534 100644
      if (!result) throw fail(404, 'not_found');
      return { status: 200, body: result };
    }
-@@ -118,8 +126,16 @@ async function handleMacTest(path: string, body: Record<string, unknown>, token:
+@@ -118,8 +130,16 @@ async function handleMacTest(path: string, body: Record<string, unknown>, token:
    if (typeof owner !== 'string' || !/^\d{15,22}$/.test(owner)) throw fail(403, 'insufficient_scope');
    const expiry = typeof expiresAt === 'string' ? Date.parse(expiresAt) : NaN;
    if (!Number.isFinite(expiry)) throw fail(400, 'validation_failed');
@@ -46,23 +52,39 @@ index 19dac0c..cdc1534 100644
  }
  
  function parseJson(buf: Buffer, req: IncomingMessage): Record<string, unknown> {
-@@ -391,6 +407,7 @@ export function createHandler(cfg: AppConfig) {
-     // LAN·VPN 밖에서 오면 아무것도 없는 척한다
-     if (!ipAllowed(req.socket.remoteAddress, cfg.allowCidrs)) { res.writeHead(404); res.end(); return; }
-     const routes: Record<string, { method: string; scope: string }> = {
-+      '/v1/mac-test/capabilities': { method: 'POST', scope: 'mac:test' },
-       '/v1/mac-test/request': { method: 'POST', scope: 'mac:test' },
-       '/v1/mac-test/claim': { method: 'POST', scope: 'mac:test' },
-       '/v1/health': { method: 'GET', scope: '' }, '/v1/news/check': { method: 'POST', scope: 'news:check' }, '/v1/news': { method: 'POST', scope: 'news:write' },
-@@ -430,7 +447,7 @@ export function createHandler(cfg: AppConfig) {
+@@ -430,7 +450,7 @@ export function createHandler(cfg: AppConfig) {
          : path === '/v1/ops/actions/claim' ? await handleActionClaim(body) : path === '/v1/ops/actions/result' ? await handleActionResult(body, cfg)
          : await handleCheck(body);
        status = out.status;
 -      quiet = (path === '/v1/mac-test/claim' && ['hold','wait'].includes((out.body as { decision: string }).decision))
-+      quiet = path === '/v1/mac-test/capabilities' || (path === '/v1/mac-test/claim' && ['hold','wait'].includes((out.body as { decision: string }).decision))
++      quiet = isMacTestSourceProbe(path, body) || (path === '/v1/mac-test/claim' && ['hold','wait'].includes((out.body as { decision: string }).decision))
          || path === '/v1/ops/actions/claim' && (out.body as { action?: unknown }).action === null;
        norm = (out as { norm?: string }).norm ?? null;
        if (useIdem) await saveIdempotent(token.id, idemKey, bodyHash, out.status, out.body);
+diff --git a/apps/ingest/test/mac-source-approval.test.ts b/apps/ingest/test/mac-source-approval.test.ts
+new file mode 100644
+index 0000000..b315f3f
+--- /dev/null
++++ b/apps/ingest/test/mac-source-approval.test.ts
+@@ -0,0 +1,18 @@
++import assert from 'node:assert/strict';
++import test from 'node:test';
++import { handleMacTest } from '../src/app.ts';
++
++test('Mac source capability probe on the request path performs no registration', async (t) => {
++  const prior = process.env.MAC_TEST_SOURCE_APPROVAL;
++  t.after(() => {
++    if (prior === undefined) delete process.env.MAC_TEST_SOURCE_APPROVAL;
++    else process.env.MAC_TEST_SOURCE_APPROVAL = prior;
++  });
++  for (const flag of ['0', '1']) {
++    process.env.MAC_TEST_SOURCE_APPROVAL = flag;
++    assert.deepEqual(await handleMacTest('/v1/mac-test/request', { sourceApproval: true }, 'fixture'),
++      { status: 200, body: { sourceApproval: Number(flag) } });
++  }
++  await assert.rejects(handleMacTest('/v1/mac-test/claim', { sourceApproval: true }, 'fixture'));
++  await assert.rejects(handleMacTest('/v1/mac-test/request', { sourceApproval: true, app: 'fixture' }, 'fixture'));
++});
 diff --git a/apps/worker/src/approvalwatch.ts b/apps/worker/src/approvalwatch.ts
 index 7b563a6..7492300 100644
 --- a/apps/worker/src/approvalwatch.ts

@@ -45,7 +45,7 @@ class TrialRunner:
         return reply
 
     def require_source_approval(self):
-        if self.post("capabilities", {}).get("sourceApproval") != 1:
+        if self.post("request", {"sourceApproval": True}).get("sourceApproval") != 1:
             raise ValueError("approval service cannot display and bind a source bundle")
 
     def claim(self, app, request_id, expires, check_idle, execute, record=None, *, source_sha=None):

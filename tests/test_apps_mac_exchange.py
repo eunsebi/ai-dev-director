@@ -108,6 +108,10 @@ def test_unbound_or_invalid_approval_never_executes(tmp_path, monkeypatch):
     rid = str(uuid4())
     deadline = datetime.now(timezone.utc) + timedelta(hours=1)
     sha = "a" * 64
+    calls = []
+    monkeypatch.setattr(trial, "post", lambda action, body: calls.append((action, body)) or {"sourceApproval": 1})
+    trial.require_source_approval()
+    assert calls == [("request", {"sourceApproval": True})]
     monkeypatch.setattr(trial, "post", lambda action, body: {"request": rid})
     with pytest.raises(ValueError, match="did not bind"):
         trial.request("sample", rid, deadline, source={"sourceSha256": sha, "changeSummary": "sample"})
