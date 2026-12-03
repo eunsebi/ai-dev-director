@@ -40,14 +40,21 @@ def hold(config):
             return "Apps 역할 설정 확인 필요 (기획 Claude, 구현 Codex, 독립 검토 Claude)"
         if config["builder"].get("mode") != "proposal":
             return "Apps 격리 구현안 모드 확인 필요"
+        from core import subscription_limits
         snapshot = limit_guard.fresh_snapshot(config, limit_guard.settings(config), ["ANTHROPIC", "OPENAI"])
         now = time.time()
-        if not fresh(snapshot["providers"].get("OPENAI") or {}, now):
+        if not os.environ.get(subscription_limits.APPS_LIMITS_ENV) and not fresh(snapshot["providers"].get("OPENAI") or {}, now):
             # Codex 기록은 Codex를 써야만 새로 생긴다. 낡았으면 한 번만 짧게 확인하고 다시 읽는다.
-            from core import subscription_limits
             subscription_limits.probe_codex()
             snapshot["providers"]["OPENAI"] = subscription_limits.codex_limits()
             now = time.time()
+        return quota_hold(snapshot, now)
+    except (KeyError, TypeError, OSError, ValueError, AttributeError):
+        return "사용량 미확인"
+
+
+def quota_hold(snapshot, now):
+    try:
         for name in ("ANTHROPIC", "OPENAI"):
             item = snapshot["providers"][name]
             if (item.get("error") or item.get("status") not in ("allowed", "allowed_warning")

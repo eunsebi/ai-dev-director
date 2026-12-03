@@ -929,7 +929,8 @@ def start_goal_mission(project_path: str, goal: str, profile: Optional[str] = No
         project_context = orch._read_project_context(previous or project_path)
         if app:
             project_context["apps_verification_command"] = command
-            project_context["mac_trial"] = "Director requests Mac execution authorization after planning, before each step."
+            if sys.platform == "darwin":
+                project_context["mac_trial"] = "Director requests Mac execution authorization after planning, before each step."
         if previous:
             project_context["note"] = "Continuing from the latest mission deliverable (isolated worktree) of this project; the listed files already exist there."
         from core import usage

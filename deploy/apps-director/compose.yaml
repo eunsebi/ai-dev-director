@@ -1,0 +1,39 @@
+services:
+  director:
+    image: apps-director-phase1:local
+    init: true
+    user: "3000:3000"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    mem_limit: 1536m
+    restart: "no"
+    network_mode: bridge
+    tmpfs: [/tmp]
+    volumes:
+      - type: bind
+        source: ${APPS_DIRECTOR_HOME:?}/home
+        target: /home/director
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${APPS_DIRECTOR_HOME:?}/data
+        target: /opt/director/data
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${APPS_DIRECTOR_HOME:?}/runs
+        target: /opt/director/runs
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${APPS_DIRECTOR_HOME:?}/projects
+        target: /projects
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${APPS_DIRECTOR_HOME:?}/limits
+        target: /limits
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${APPS_DIRECTOR_CLI_MODULES:?}
+        target: /opt/cli/node_modules
+        read_only: true
+        bind: {create_host_path: false}

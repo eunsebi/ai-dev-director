@@ -86,6 +86,9 @@ def over_limit(snapshot: Dict[str, Any], providers: List[str], opts: Dict[str, A
 def fresh_snapshot(config: Optional[dict], opts: Dict[str, Any], providers: List[str]) -> Dict[str, Any]:
     """구독 한도 묶음. Claude를 쓰는데 정보가 오래됐으면 여기서 한 번(동기) 새로 확인한다."""
     from core import subscription_limits as sl
+    external = sl.external_apps_snapshot()
+    if external is not None:
+        return external
     if "ANTHROPIC" in providers:
         entry = sl._read_cache().get("claude") or {}
         age_min = (time.time() - float(entry.get("checked_at") or 0)) / 60

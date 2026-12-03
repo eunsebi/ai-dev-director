@@ -73,6 +73,35 @@ def test_apps_stale_codex_record_is_probed_once(monkeypatch):
     assert apps_flow.hold(config) == "OPENAI 5시간 95%"
 
 
+def test_external_apps_limits_fail_closed_without_model_probes(tmp_path, monkeypatch):
+    import json
+    from core import subscription_limits
+
+    config = {"head": {"provider": "claude"}, "builder": {"provider": "openai", "mode": "proposal"},
+              "reviewer": {"provider": "claude"}}
+    path = tmp_path / "snapshot.json"
+    monkeypatch.setenv(subscription_limits.APPS_LIMITS_ENV, str(path))
+
+    def unexpected_probe():
+        raise AssertionError("External quota checks must not start a model")
+
+    monkeypatch.setattr(subscription_limits, "_probe_claude", unexpected_probe)
+    monkeypatch.setattr(subscription_limits, "probe_codex", unexpected_probe)
+    now = time.time()
+    entry = {"checked_at": now, "status": "allowed", "windows": [
+        {"label": label, "used_percent": 25, "resets_at": now + 600} for label in ("5시간", "주간")
+    ]}
+    payload = {"now": now, "providers": dict.fromkeys(("ANTHROPIC", "OPENAI"), entry)}
+    assert apps_flow.hold(config)
+    path.write_text(json.dumps(payload))
+    assert apps_flow.hold(config) is None
+    assert subscription_limits.snapshot(config) == payload
+    payload["now"] -= 61
+    path.write_text(json.dumps(payload))
+    assert apps_flow.hold(config)
+    assert subscription_limits.snapshot(config)["error"]
+
+
 def test_registered_command_replaces_global_verification_and_requires_path(tmp_path, monkeypatch):
     import json
     from core.orchestrator import Orchestrator

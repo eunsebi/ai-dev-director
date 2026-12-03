@@ -26,6 +26,7 @@ CACHE = ROOT / "data" / "subscription_limits.json"
 CODEX_SESSIONS = Path.home() / ".codex" / "sessions"
 DEFAULT_PROBE_MINUTES = 10
 PROBE_TIMEOUT = 90
+APPS_LIMITS_ENV = "DIRECTOR_APPS_LIMITS_FILE"
 
 _lock = threading.Lock()
 _probing = False
@@ -353,7 +354,25 @@ def _minutes(opts: Dict[str, Any], key: str) -> float:
         return DEFAULT_PROBE_MINUTES
 
 
+def external_apps_snapshot() -> Optional[Dict[str, Any]]:
+    """Read a passive quota snapshot from the operator's relay, if configured."""
+    source = os.environ.get(APPS_LIMITS_ENV)
+    if not source:
+        return None
+    try:
+        payload = json.loads(Path(source).read_text(encoding="utf-8"))
+        age = _now() - payload["now"]
+        if not 0 <= age <= 60 or not isinstance(payload["providers"], dict):
+            raise ValueError("stale or malformed snapshot")
+        return payload
+    except (OSError, ValueError, TypeError, KeyError):
+        return {"now": _now(), "providers": {}, "error": "Apps 사용량 미확인"}
+
+
 def snapshot(config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    external = external_apps_snapshot()
+    if external is not None:
+        return external
     opts = (config or {}).get("subscription_limits") or {}
     return {"now": _now(), "providers": {"ANTHROPIC": claude_limits(_minutes(opts, "claude_probe_minutes")),
                                          "OPENAI": codex_limits_watched(opts.get("codex_probe_minutes", 0)),
