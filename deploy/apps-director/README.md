@@ -86,3 +86,38 @@ enabling `MAC_TEST_SOURCE_APPROVAL=1` on the updated ingest app. The Mac checks
 the capability through `POST /v1/mac-test/request` with a body containing only
 `sourceApproval: true`. The probe does not register a request. Existing approval requests without
 source metadata keep their current behavior.
+
+## Company cutover
+
+Use `compose.yaml`, `compose.mac.yaml` and `compose.company.yaml` in that order.
+Build the tested revision under the phase 3 image tag. Keep the same private
+state and registered projects. The `quota` job is the only service with a
+writable quota mount. It reads Codex quota through the signed-in app server and
+shares a snapshot with the foreground Director and the company intake command.
+The snapshot expires after 15 minutes. Missing provider windows or measurements
+block intake and model calls.
+
+Run `docker compose ... run --rm quota` to publish a passive snapshot. It
+reads previously recorded Claude usage. When the operator approves a Claude
+refresh, run `docker compose ... run --rm quota refresh-limits --probe-claude`.
+The existing short Haiku probe can use the subscription. The job skips the
+probe when Codex is unconfirmed, either current Codex cap is hit, or a still
+active Claude window is at its cap. It retries a Claude probe at most once
+every ten minutes.
+
+Deploy the company client with a dedicated SSH profile restricted to
+`company_gate.py STATE_DIR SNAPSHOT_FILE` on the NAS. Supply the exact original
+SSH command `apps-company-v1`. The gate supports only quota reads, submission
+and status for Apps requests. It exposes no Docker or start action.
+Set `COMPANY_APPS_NAS_SSH_CONFIG` and `COMPANY_APPS_NAS_HOST` for the company
+client, set `COMPANY_APPS_INTAKE` to that client, and opt in with
+`COMPANY_APPS_LIMITS_VIA_INTAKE=1`. Other company quota readers retain their
+current configuration.
+
+Before replacing the company route, finish any Apps intake still assigned to
+the Mac or account for it explicitly. After the company approval is recorded,
+the operator starts a queued NAS request using
+`docker compose ... run --rm director start-intake REQ_ID`.
+Resume a paused job with its mission ID. The company client can only see status.
+Restore the previous company intake and remove the opt-in to revert the route.
+Preserve NAS requests and results for reconciliation before submitting again.

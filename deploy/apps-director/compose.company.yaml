@@ -1,0 +1,18 @@
+services:
+  director:
+    image: ${APPS_DIRECTOR_COMPANY_IMAGE:-apps-director-phase3:local}
+    environment:
+      DIRECTOR_APPS_LIMITS_MAX_AGE: "900"
+  quota:
+    extends:
+      file: compose.yaml
+      service: director
+    image: ${APPS_DIRECTOR_COMPANY_IMAGE:-apps-director-phase3:local}
+    command: ["refresh-limits"]
+    environment:
+      DIRECTOR_APPS_LIMITS_MAX_AGE: "900"
+    volumes:
+      - type: bind
+        source: ${APPS_DIRECTOR_HOME:?}/limits
+        target: /limits
+        bind: {create_host_path: false}

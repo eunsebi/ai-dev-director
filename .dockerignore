@@ -14,6 +14,7 @@
 !deploy/apps-director/apps.py
 !deploy/apps-director/guard.py
 !deploy/apps-director/mac_test.py
+!deploy/apps-director/nas_limits.py
 !config.yaml
 !companion.json
 !companion_server.py

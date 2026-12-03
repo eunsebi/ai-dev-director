@@ -86,11 +86,11 @@ def parse_claude_stream(stdout: str) -> Optional[Dict[str, Any]]:
     return {"windows": windows, "status": info.get("status")}
 
 
-def _probe_claude() -> None:
+def _probe_claude(executable=None) -> None:
     global _probing
     try:
         from core.env_utils import resolve_cli, get_sanitized_env
-        exe = resolve_cli("claude")
+        exe = executable or resolve_cli("claude")
         entry: Dict[str, Any] = {"checked_at": _now()}
         if not exe:
             entry["error"] = "Claude CLI를 찾지 못했습니다."
@@ -354,19 +354,24 @@ def _minutes(opts: Dict[str, Any], key: str) -> float:
         return DEFAULT_PROBE_MINUTES
 
 
-def external_apps_snapshot() -> Optional[Dict[str, Any]]:
-    """Read a passive quota snapshot from the operator's relay, if configured."""
-    source = os.environ.get(APPS_LIMITS_ENV)
-    if not source:
-        return None
+def read_apps_snapshot(source, max_age):
     try:
         payload = json.loads(Path(source).read_text(encoding="utf-8"))
         age = _now() - payload["now"]
-        if not 0 <= age <= 60 or not isinstance(payload["providers"], dict):
+        if not 0 <= age <= max_age or not isinstance(payload["providers"], dict):
             raise ValueError("stale or malformed snapshot")
         return payload
     except (OSError, ValueError, TypeError, KeyError):
         return {"now": _now(), "providers": {}, "error": "Apps 사용량 미확인"}
+
+
+def external_apps_snapshot() -> Optional[Dict[str, Any]]:
+    """Read a passive quota snapshot shared with the Apps operator."""
+    source = os.environ.get(APPS_LIMITS_ENV)
+    if not source:
+        return None
+    age = os.environ.get("DIRECTOR_APPS_LIMITS_MAX_AGE", "60")
+    return read_apps_snapshot(source, min(int(age), 900) if age.isdecimal() else 60)
 
 
 def snapshot(config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
