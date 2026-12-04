@@ -102,6 +102,10 @@ Every refresh first reads both Claude windows with the CLI `get_usage` control
 request, which runs no model turn. The gated Haiku probe below remains for a
 CLI or login that cannot answer it, and for opening an idle window (0% with no
 reset time) when approved work waits.
+Each refresh also writes `limits/share/usage.json` (numbers only, world
+readable) for the management home on the same NAS. Antigravity is added to that
+file when its own home is mounted at `/agy` in the `quota` service; see the
+usage plan for installation and sign-in. It never enters the gating snapshot.
 Run `docker compose ... run --rm quota` to publish a passive snapshot. Use
 `quota_tick.py PRIVATE_COMPOSE ACTIVE_UNTIL_FILE ENV_FILE` in the approved NAS
 cron to enable gated Haiku refresh. The host command reads the existing

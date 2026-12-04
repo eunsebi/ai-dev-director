@@ -6,8 +6,10 @@ import os
 import select
 import sqlite3
 import subprocess
+import sys
 import time
 from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 
 from core import subscription_limits as limits
@@ -19,6 +21,10 @@ MIN_PROBE_INTERVAL = 1800
 DAILY_PROBE_LIMIT = 48
 WORK_MAX_AGE = 900
 CAPS = {"5시간": 90, "주간": 85}
+# Antigravity has its own home, mounted into the quota service only, so Apps builders never see that Google login.
+AGY_HOME = Path("/agy")
+AGY_TIMEOUT = 10
+SHARED_NAMES = (("ANTHROPIC", "Claude"), ("OPENAI", "Codex"), ("GOOGLE", "Antigravity"))
 
 
 def codex_account(executable):
@@ -144,6 +150,75 @@ def run_claude_probe(ledger, now):
         return result["status"]
 
 
+def antigravity_usage(state):
+    """Weekly buckets from the local `/usage` command. None when not installed, not signed in or unreadable."""
+    executable, stopped = AGY_HOME / ".local/bin/agy", state / "agy-disabled"
+    if not executable.is_file() or stopped.exists():
+        return None
+    env = dict(get_sanitized_env(), HOME=str(AGY_HOME), TZ="UTC",
+               AGY_CLI_FORCE_FILE_TOKEN_STORAGE="true", AGY_CLI_DISABLE_AUTO_UPDATE="true")
+    try:
+        out = subprocess.run([str(executable), "-p", "/usage", "--output-format", "json", "--mode", "plan"],
+                             cwd=str(AGY_HOME), env=env, capture_output=True, text=True, timeout=AGY_TIMEOUT,
+                             stdin=subprocess.DEVNULL)
+        tokens = json.loads(out.stdout)["usage"]["total_tokens"]
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return None
+    if tokens != 0:
+        # `/usage` reached a model: stop instead of spending quota every few minutes. Remove the file to retry.
+        stopped.write_text("/usage used model tokens\n", encoding="utf-8")
+        return None
+    parsed = limits.parse_agy_usage(out.stdout)
+    if not parsed:
+        return None
+    full = all(window["status"] == "rejected" for window in parsed["windows"])
+    return dict(parsed, status="rejected" if full else "allowed", checked_at=time.time())
+
+
+def iso(at):
+    if type(at) not in (int, float):
+        return None
+    return datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def usage_row(name, entry):
+    checked, status = entry.get("checked_at"), entry.get("status")
+    windows = [{"label": w["label"], "pct": w["used_percent"], "resets": iso(w.get("resets_at")),
+                "status": w.get("status")}
+               for w in entry.get("windows", []) if type(w.get("used_percent")) in (int, float)]
+    if not iso(checked) or not (windows or status == "rejected"):
+        return None
+    return {"name": name, "status": status, "checked_at": iso(checked), "windows": windows}
+
+
+def publish_usage(state, providers):
+    """Numbers only, for the management home on this NAS. A provider without a new reading keeps its last one."""
+    folder = state / "share"
+    folder.mkdir(exist_ok=True)
+    folder.chmod(0o755)
+    target = folder / "usage.json"
+    try:
+        rows = {row["name"]: row for row in json.loads(target.read_bytes())["limits"]}
+    except (OSError, ValueError, KeyError, TypeError):
+        rows = {}
+    for key, name in SHARED_NAMES:
+        row = usage_row(name, providers.get(key) or {})
+        if row and row["checked_at"] >= rows.get(name, {}).get("checked_at", ""):
+            rows[name] = row
+    staging = folder / "usage.tmp"
+    staging.write_text(json.dumps({"limits": [rows[n] for _, n in SHARED_NAMES if n in rows]},
+                                  ensure_ascii=False), encoding="utf-8")
+    staging.chmod(0o644)
+    os.replace(staging, target)
+
+
+def share(state, providers):
+    try:
+        publish_usage(state, providers)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        print("usage share failed", file=sys.stderr)
+
+
 def refresh(path, probe_claude=False, work=None):
     with path.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -175,4 +250,10 @@ def refresh(path, probe_claude=False, work=None):
         snapshot = {"now": time.time(), "providers": {"ANTHROPIC": claude, "OPENAI": codex},
                     "claude_probe": decision}
         write_json(path, snapshot)
+        # The gating snapshot is already saved. Antigravity is display only and never enters it.
+        share(path.parent, snapshot["providers"])
+        if decision not in ("ok", "error"):  # a paid probe already used most of the tick's time budget
+            antigravity = antigravity_usage(path.parent)
+            if antigravity:
+                share(path.parent, {"GOOGLE": antigravity})
         return snapshot
