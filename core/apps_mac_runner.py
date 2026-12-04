@@ -1,6 +1,7 @@
 """One-shot Mac authorization client for the isolated trial."""
 import json
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 
@@ -16,7 +17,7 @@ class TrialRunner:
         self.token = token
         self.database = database
         self.http = build_opener(NoRedirect())
-        with sqlite3.connect(database) as db:
+        with closing(sqlite3.connect(database)) as db, db:
             db.execute("CREATE TABLE IF NOT EXISTS consumed (request TEXT PRIMARY KEY)")
 
     def post(self, action, body):
@@ -32,11 +33,11 @@ class TrialRunner:
                 raise ValueError("oversized response")
             return json.loads(data) if data else {}
 
-    def request(self, app, request_id, expires, *, source=None):
+    def request(self, app, request_id, expires, *, source=None, company=False):
         payload = {"app": app, "request": str(request_id), "expiresAt": expires.isoformat()}
         if source:
             payload.update(source)
-        reply = self.post("request", payload)
+        reply = self.post("company-request" if company else "request", payload)
 
         if reply.get("request") != str(request_id):
             raise ValueError("unexpected request confirmation")
@@ -50,7 +51,7 @@ class TrialRunner:
 
     def claim(self, app, request_id, expires, check_idle, execute, record=None, *, source_sha=None):
         # The server owns expiry: an explicit hold survives the original deadline.
-        with sqlite3.connect(self.database) as db:
+        with closing(sqlite3.connect(self.database)) as db:
             if db.execute("SELECT 1 FROM consumed WHERE request=?", (str(request_id),)).fetchone():
                 return "consumed"
         idle = check_idle()
@@ -76,7 +77,7 @@ class TrialRunner:
             return "invalid"
         if valid_until.tzinfo is None or datetime.now(timezone.utc) >= valid_until:
             return "invalid"
-        with sqlite3.connect(self.database) as db:
+        with closing(sqlite3.connect(self.database)) as db, db:
             inserted = db.execute("INSERT OR IGNORE INTO consumed VALUES (?)", (str(request_id),)).rowcount
         if not inserted:
             return "consumed"

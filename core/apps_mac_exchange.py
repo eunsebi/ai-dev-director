@@ -206,9 +206,17 @@ def publish(mailbox, app, stage, root, allow, manifest_path, goal=""):
 
 def validate_result(result, manifest):
     keys = {"app", "request", "sourceSha256", "status", "passed", "failed", "approvedAt"}
+    if manifest.get("stage") == "company" and isinstance(result, dict) and result.get("status") == "passed":
+        from core.company_mac_jobs import artifact
+
+        keys.add("artifact")
+        artifact(result)
+    statuses = {"passed", "failed", "expired", "consumed", "timeout"}
+    if manifest.get("stage") == "company":
+        statuses.add("hold")
     if (not isinstance(result, dict) or result.keys() != keys
             or any(result[k] != manifest[k] for k in ("app", "request", "sourceSha256"))
-            or result["status"] not in ("passed", "failed", "expired", "consumed", "timeout")
+            or result["status"] not in statuses
             or any(type(result[k]) is not int or not 0 <= result[k] <= 100000 for k in ("passed", "failed"))):
         raise ValueError("invalid Mac result")
     approval = result["approvedAt"]

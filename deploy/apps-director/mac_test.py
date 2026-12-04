@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -18,6 +18,7 @@ from core.apps_mac_exchange import (
     APP, MAX_MESSAGE, SHA, extract, read_json, request_id, validate_result, write_json,
 )
 from core.apps_mac_runner import TrialRunner
+from core.company_mac_jobs import ARTIFACT_MAX, CAPTURE, JOBS, RENDER, artifact, summary as company_summary
 
 MAILBOX_COMMAND = "mac-mailbox-v1"
 
@@ -143,6 +144,35 @@ def execute(app, folder):
     return {"status": status, "passed": counts["passed"], "failed": counts["failed"]}
 
 
+def execute_company(kind, settings, folder):
+    from core.process_runner import ProcessTreeRunner
+
+    output = folder / ("output.mov" if kind == CAPTURE else "output.mp4")
+    if kind == CAPTURE:
+        helper = Path(settings["capture_helper"])
+        if not helper.is_absolute() or helper.name != "company-window-capture":
+            raise ValueError("local window-only capture helper required")
+        command = [str(helper), settings["bundle_id"], settings["window_title"], str(output)]
+    else:
+        ffmpeg = Path(settings["ffmpeg"])
+        if not ffmpeg.is_absolute() or ffmpeg.name != "ffmpeg":
+            raise ValueError("local FFmpeg path required")
+        command = [str(ffmpeg), "-nostdin", "-protocol_whitelist", "file", "-f", "mov",
+                   "-i", str(folder / "input.mp4"), "-t", "120", "-vf",
+                   "scale=1280:1920:force_original_aspect_ratio=decrease:force_divisible_by=2",
+                   "-c:v", "libx264", "-c:a", "aac", "-fs", str(ARTIFACT_MAX), str(output)]
+    timeout = JOBS[kind][1]
+    result = ProcessTreeRunner.run(argv=command, cwd=str(folder), env={"PATH": "/usr/bin:/bin"},
+                                   timeout=timeout, no_output_timeout=timeout)
+    if result.timed_out:
+        return {"status": "timeout"}
+    if result.exit_code or not output.is_file() or output.stat().st_size > ARTIFACT_MAX:
+        return {"status": "failed"}
+    evidence = {"artifact": base64.b64encode(output.read_bytes()).decode("ascii")}
+    artifact(evidence)
+    return {"status": "passed", "passed": 1, **evidence}
+
+
 def receive_one(manifest, apps, state, trial, call):
     app, rid, sha = (manifest[key] for key in ("app", "request", "sourceSha256"))
     request_id(rid)
@@ -158,9 +188,17 @@ def receive_one(manifest, apps, state, trial, call):
     summary = manifest["changeSummary"]
     if expires.tzinfo is None or not isinstance(summary, str) or not 1 <= len(summary) <= 500:
         raise ValueError("invalid request metadata")
+    company = app in JOBS
+    if company != (manifest.get("stage") == "company"):
+        raise ValueError("wrong Mac job type")
+    if company and summary != company_summary(app, summary.split(" · ", 1)[0]):
+        raise ValueError("wrong company Mac approval description")
     approval = {}
     evidence = {"app": app, **identity, "approvedAt": None, "passed": 0, "failed": 0}
-    registered = trial.request(app, rid, expires, source={"sourceSha256": sha, "changeSummary": summary})
+    registered = (
+        {"decision": "expired" if datetime.now(timezone.utc) >= expires else "wait"} if company else
+        trial.request(app, rid, expires, source={"sourceSha256": sha, "changeSummary": summary})
+    )
 
     def run():
         evidence["approvedAt"] = approval["approved_at"]
@@ -169,8 +207,9 @@ def receive_one(manifest, apps, state, trial, call):
             with tempfile.TemporaryDirectory(prefix="mac-test-", dir=state) as temporary:
                 folder = Path(temporary)
                 encoded = call({"action": "fetch", **identity})
-                extract(base64.b64decode(encoded, validate=True), sha, folder, apps[app]["source"])
-                evidence.update(execute(apps[app], folder))
+                allow = ["capture.txt" if app == CAPTURE else "input.mp4"] if company else apps[app]["source"]
+                extract(base64.b64decode(encoded, validate=True), sha, folder, allow)
+                evidence.update(execute_company(app, apps[app], folder) if company else execute(apps[app], folder))
         except (OSError, ValueError, KeyError, zipfile.BadZipFile):
             print("Mac 시험 소스 또는 실행 확인 실패", file=sys.stderr)
         finally:
@@ -179,7 +218,7 @@ def receive_one(manifest, apps, state, trial, call):
     decision = "expired" if registered.get("decision") == "expired" else trial.claim(
         app, rid, expires, lambda: False, run, record=approval.update, source_sha=sha,
     )
-    if decision in ("expired", "consumed"):
+    if decision in ("expired", "consumed") or (company and decision == "hold"):
         evidence["status"] = decision
         write_json(result_path, evidence)
     if result_path.exists():
