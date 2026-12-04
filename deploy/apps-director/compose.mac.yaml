@@ -1,6 +1,6 @@
 services:
   director:
-    image: ${APPS_DIRECTOR_MAC_IMAGE:-apps-director-phase2:local}
+    image: ${APPS_DIRECTOR_MAC_IMAGE:-apps-director:local}
     environment:
       DIRECTOR_APPS_MAC_MAILBOX: /mac-mailbox
     volumes:

@@ -1,13 +1,13 @@
 services:
   director:
-    image: ${APPS_DIRECTOR_COMPANY_IMAGE:-apps-director-phase3:local}
+    image: ${APPS_DIRECTOR_COMPANY_IMAGE:-apps-director:local}
     environment:
       DIRECTOR_APPS_LIMITS_MAX_AGE: "900"
   quota:
     extends:
       file: compose.yaml
       service: director
-    image: ${APPS_DIRECTOR_COMPANY_IMAGE:-apps-director-phase3:local}
+    image: ${APPS_DIRECTOR_COMPANY_IMAGE:-apps-director:local}
     command: ["refresh-limits"]
     environment:
       DIRECTOR_APPS_LIMITS_MAX_AGE: "900"

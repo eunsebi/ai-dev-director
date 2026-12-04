@@ -1,6 +1,6 @@
 services:
   director:
-    image: apps-director-phase1:local
+    image: apps-director:local
     init: true
     user: "3000:3000"
     cap_drop: [ALL]

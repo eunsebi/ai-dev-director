@@ -1,7 +1,7 @@
 # Apps Director on demand
 
 Build from a clean checkout at the repository root using
-`docker build -f deploy/apps-director/Dockerfile -t apps-director-phase1:local .`.
+`docker build -f deploy/apps-director/Dockerfile -t apps-director:local .`.
 Set `APPS_DIRECTOR_HOME` to the approved state directory and
 `APPS_DIRECTOR_CLI_MODULES` to the existing Linux CLI packages directory.
 Provision `home`, `data`, `runs`, `projects` and `limits` under the state
@@ -90,7 +90,8 @@ source metadata keep their current behavior.
 ## Company cutover
 
 Use `compose.yaml`, `compose.mac.yaml` and `compose.company.yaml` in that order.
-Build the tested revision under the phase 3 image tag. Keep the same private
+Build the tested revision as `apps-director:local` or set
+`APPS_DIRECTOR_COMPANY_IMAGE` to its versioned image. Keep the same private
 state and registered projects. The `quota` job is the only service with a
 writable quota mount. It reads Codex quota through the signed-in app server and
 shares a snapshot with the foreground Director and the company intake command.
