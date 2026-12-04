@@ -3,6 +3,7 @@ import fcntl
 import json
 import sqlite3
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -168,3 +169,61 @@ def test_timed_out_tick_stops_only_its_own_container(tmp_path, monkeypatch):
     assert tick.tick(tmp_path / "compose.yaml", tmp_path / "active-until", tmp_path / "env") == 1
     assert json.loads(calls[0][1]["input"]) == {"active": False}
     assert calls[1][0][-4:] == ["stop", "--time", "3", tick.JOB]
+
+
+def test_automatic_window_tracks_confirmed_live_demand_and_does_not_extend(tmp_path, monkeypatch):
+    now = int(time.time())
+    monkeypatch.setattr(tick.time, "time", lambda: now)
+    marker = tmp_path / "active-until"
+    approval = "A-20261204-001"
+    board = {"blocked": f"Apps 한도 갱신 대기 ({approval}) · Claude 사용량 미확인",
+             "history": f"A4 PRD 착수: {approval} · 확정"}
+    reply = {"state": "working", "pending": False, "development": []}
+
+    def query(cmd, **kwargs):
+        times = dict.fromkeys(("generated_at", "received_at", "checked_at"), now)
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(dict(reply, **times)).encode())
+
+    monkeypatch.setattr(tick.subprocess, "run", query)
+    assert tick.read_work_state(marker, auto=True)["active"] is False
+    reply["development"] = [board]
+    reply["pending"] = True
+    assert tick.read_work_state(marker, auto=True)["active"] is False
+    reply["pending"] = False
+    work = tick.read_work_state(marker, auto=True)
+    assert work["active"] is True and limits.work_permission(work, now) is None
+    assert approval not in str(work) and work["active_until"] == now + 43200
+    next_board = {key: value.replace(approval, "A-20261204-002") for key, value in board.items()}
+    now += 3600
+    reply["development"] = [board, next_board]
+    assert tick.read_work_state(marker, auto=True)["active_until"] == work["active_until"]
+    reply["state"] = "vacation"
+    assert tick.read_work_state(marker, auto=True)["active"] is False
+    reply.update(state="working", development=[])
+    assert tick.read_work_state(marker, auto=True)["active"] is False
+    reply["development"] = [board]
+    now = work["active_until"]
+    assert tick.read_work_state(marker, auto=True)["active"] is False
+
+
+def test_read_only_gate_filters_quota_and_rejects_any_other_command(tmp_path, monkeypatch, capsys):
+    reader = load("limits_gate")
+    now = time.time()
+    file = tmp_path / "snapshot.json"
+    windows = [{"label": label, "used_percent": 20, "resets_at": now + 300, "private": "omitted"}
+               for label in ("5시간", "주간")]
+    file.write_text(json.dumps({"now": now, "providers": {
+        "OPENAI": {"status": "allowed", "checked_at": now, "windows": windows},
+        "ANTHROPIC": {"status": "allowed", "checked_at": now - 3700, "windows": windows},
+        "GOOGLE": {"status": "allowed", "checked_at": now, "windows": windows},
+    }}))
+    monkeypatch.setattr(sys, "argv", ["limits_gate.py", str(file)])
+    monkeypatch.setenv("SSH_ORIGINAL_COMMAND", "apps-company-v1")
+    with pytest.raises(SystemExit) as rejected:
+        reader.main()
+    assert rejected.value.code == 2
+    monkeypatch.setenv("SSH_ORIGINAL_COMMAND", "apps-limits-v1")
+    reader.main()
+    report = json.loads(capsys.readouterr().out)
+    assert list(report["providers"]) == ["OPENAI"]
+    assert "private" not in str(report)

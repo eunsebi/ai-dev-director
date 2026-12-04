@@ -4,6 +4,7 @@ import argparse
 import fcntl
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -34,6 +35,7 @@ SELECT json_build_object(
     'generated_at', extract(epoch FROM latest.generated_at),
     'received_at', extract(epoch FROM latest.received_at),
     'state', (SELECT CASE WHEN count(*) = 1 THEN min(state) END FROM apps),
+    'development', latest.data #> '{app_team,development}',
     'pending', EXISTS (
         SELECT FROM ops_actions
         WHERE kind = 'company_vacation' AND payload->>'division' IN ('apps', 'all')
@@ -44,14 +46,55 @@ SELECT json_build_object(
 """
 
 
-def read_work_state(active_until):
-    try:
-        until = int(active_until.read_text(encoding="utf-8").strip())
-        if not 0 < until - time.time() <= 43200:
-            return {"active": False}
-    except (OSError, ValueError):
-        return {"active": False}
+def approved_demand(rows):
+    if not isinstance(rows, list):
+        return set()
+    approvals = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        blocked = row.get("blocked")
+        if not isinstance(blocked, str) or not isinstance(row.get("history"), str):
+            continue
+        match = re.match(r"^Apps 한도 갱신 대기 \((A-\d{8}-\d{3})\)(?:$| · )", blocked)
+        if match:
+            approval = match[1]
+            if any(line == f"{stage}: {approval} · 확정"
+                   for stage in ("A4 PRD 착수", "A4 중간 시연")
+                   for line in row["history"].split(" / ")):
+                approvals.add(approval)
+    return approvals
 
+
+def automatic_window(path, approvals, now):
+    """Only current demand uses a window, and it never extends its original deadline."""
+    try:
+        leases = json.loads(path.read_bytes())
+    except FileNotFoundError:
+        leases = {}
+    if not isinstance(leases, dict) or any(type(until) is not int for until in leases.values()):
+        raise ValueError("invalid automatic window ledger")
+    deadline = max((leases[approval] for approval in approvals & leases.keys()
+                    if 0 < leases[approval] - now <= 43200), default=int(now) + 43200)
+    updated = dict(leases)
+    for approval in approvals:
+        updated.setdefault(approval, deadline)
+    if updated != leases:
+        staging = path.with_suffix(".tmp")
+        staging.write_text(json.dumps(updated), encoding="utf-8")
+        os.replace(staging, path)
+    return max((updated[approval] for approval in approvals
+                if 0 < updated[approval] - now <= 43200), default=0)
+
+
+def read_work_state(active_until, auto=False):
+    if not auto:
+        try:
+            until = int(active_until.read_text(encoding="utf-8").strip())
+            if not 0 < until - time.time() <= 43200:
+                return {"active": False}
+        except (OSError, ValueError):
+            return {"active": False}
     try:
         result = subprocess.run(
             [*DOCKER, "exec", "--env", "PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout=5000",
@@ -66,18 +109,26 @@ def read_work_state(active_until):
                  for key in ("checked_at", "generated_at", "received_at")}
         clean["state"] = raw["state"] if raw.get("state") in ("working", "vacation", "finishing") else None
         clean["pending"] = raw["pending"] if type(raw.get("pending")) is bool else None
-        return dict(clean, active=True)
+        if auto:
+            now = time.time()
+            fresh = all(clean[key] is not None and 0 <= now - clean[key] <= max_age
+                        for key, max_age in (("checked_at", 120), ("generated_at", 900), ("received_at", 900)))
+            if not fresh or clean["state"] != "working" or clean["pending"] is not False:
+                return dict(clean, active=False)
+            until = automatic_window(active_until.with_name("work-windows.json"),
+                                     approved_demand(raw.get("development")), now)
+        return dict(clean, active=bool(until), active_until=until)
     except (OSError, ValueError, subprocess.SubprocessError):
         return {}
 
 
-def tick(private_compose, active_until, env_file):
+def tick(private_compose, active_until, env_file, auto=False):
     with active_until.with_name("quota-cron.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return 0
-        work = read_work_state(active_until)
+        work = read_work_state(active_until, auto=True) if auto else read_work_state(active_until)
         command = [*DOCKER, "compose", "--env-file", str(env_file), "-f", str(HERE / "compose.yaml"),
                    "-f", str(HERE / "compose.company.yaml"), "-f", str(private_compose),
                    "run", "--rm", "-T", "--interactive", "--name", JOB, "quota", "refresh-limits", "--probe-claude"]
@@ -98,11 +149,12 @@ def main():
     parser.add_argument("private_compose", type=Path)
     parser.add_argument("active_until", type=Path)
     parser.add_argument("env_file", type=Path)
+    parser.add_argument("--auto", action="store_true", help="open a bounded window for confirmed Apps work")
     args = parser.parse_args()
     if not all(path.is_absolute() for path in (args.private_compose, args.active_until, args.env_file)):
         parser.error("use absolute private configuration paths")
     try:
-        return tick(args.private_compose, args.active_until, args.env_file)
+        return tick(args.private_compose, args.active_until, args.env_file, args.auto)
     except (OSError, subprocess.SubprocessError):
         parser.exit(1, "quota tick failed\n")
 

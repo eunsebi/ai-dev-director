@@ -1,0 +1,6 @@
+#!/bin/sh
+# Install alongside the private SSH profile. The server also forces this one command.
+set -eu
+test "$#" -eq 0 || exit 2
+exec /usr/bin/ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=3 \
+  -F "$HOME/.config/apps-common-limits/ssh_config" nas-apps-limits apps-limits-v1 </dev/null

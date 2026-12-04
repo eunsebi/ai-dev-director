@@ -107,6 +107,9 @@ def work_permission(work, now):
         return "idle"
     if work.get("active") is not True:
         return "unknown-work-state"
+    if "active_until" in work and (type(work["active_until"]) not in (float, int)
+                                  or not 0 < work["active_until"] - now <= 43200):
+        return "idle"
     for key in ("checked_at", "generated_at", "received_at"):
         at = work.get(key)
         age = 120 if key == "checked_at" else WORK_MAX_AGE
