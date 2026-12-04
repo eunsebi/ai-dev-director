@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 import re
+import sys
 import threading
 import time
 from pathlib import Path
@@ -44,6 +45,7 @@ def start_intake(ident, store, start_goal_mission):
 
 
 def main():
+    os.umask(0o077)
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("limits")
@@ -61,15 +63,26 @@ def main():
     if args.command == "refresh-limits":
         from nas_limits import refresh
         try:
-            snapshot = refresh(Path(os.environ[APPS_LIMITS_ENV]), args.probe_claude)
+            work = None
+            if args.probe_claude and not sys.stdin.isatty():
+                raw = sys.stdin.buffer.read(4097)
+                if 0 < len(raw) <= 4096:
+                    try:
+                        work = json.loads(raw)
+                    except ValueError:
+                        pass
+            snapshot = refresh(Path(os.environ[APPS_LIMITS_ENV]), args.probe_claude, work)
         except (OSError, KeyError):
             parser.exit(1, "NAS 한도 스냅샷 기록 실패\n")
     else:
         snapshot = external_apps_snapshot()
+    if args.command == "refresh-limits":
+        print(json.dumps(snapshot, ensure_ascii=False))
+        return 0
     reason = quota_hold(snapshot, time.time())
     if reason:
         parser.exit(1, "USAGE_LIMIT_GUARD: " + reason + "\n")
-    if args.command in ("limits", "refresh-limits"):
+    if args.command == "limits":
         print(json.dumps(snapshot, ensure_ascii=False))
         return 0
 

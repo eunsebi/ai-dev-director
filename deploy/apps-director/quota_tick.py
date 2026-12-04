@@ -1,0 +1,111 @@
+"""Short NAS cron entry point. It passes only distilled work state to quota."""
+
+import argparse
+import fcntl
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+JOB = "apps-director-quota-tick"
+DOCKER = ["sudo", "-n", "docker"]
+
+# One statement, one database snapshot. A vacation request arriving after the
+# company snapshot (or still pending) makes the snapshot unsafe for a probe.
+WORK_SQL = """
+WITH latest AS (
+    SELECT generated_at, received_at, data
+    FROM ops_snapshots
+    WHERE kind = 'company' AND source = 'papercode-company'
+    ORDER BY received_at DESC LIMIT 1
+), apps AS (
+    SELECT division->>'state' AS state
+    FROM latest, LATERAL jsonb_array_elements(
+      CASE WHEN jsonb_typeof(data #> '{vacation,divisions}') = 'array'
+      THEN data #> '{vacation,divisions}' ELSE '[]'::jsonb END
+    ) AS divisions(division)
+    WHERE division->>'id' = 'apps'
+)
+SELECT json_build_object(
+    'checked_at', extract(epoch FROM statement_timestamp()),
+    'generated_at', extract(epoch FROM latest.generated_at),
+    'received_at', extract(epoch FROM latest.received_at),
+    'state', (SELECT CASE WHEN count(*) = 1 THEN min(state) END FROM apps),
+    'pending', EXISTS (
+        SELECT FROM ops_actions
+        WHERE kind = 'company_vacation' AND payload->>'division' IN ('apps', 'all')
+          AND (status IN ('queued', 'running') OR requested_at > latest.generated_at
+               OR finished_at > latest.generated_at)
+    )
+) FROM latest
+"""
+
+
+def read_work_state(active_until):
+    try:
+        until = int(active_until.read_text(encoding="utf-8").strip())
+        if not 0 < until - time.time() <= 43200:
+            return {"active": False}
+    except (OSError, ValueError):
+        return {"active": False}
+
+    try:
+        result = subprocess.run(
+            [*DOCKER, "exec", "--env", "PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout=5000",
+             "papercode-postgres", "psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-U", "pc_owner",
+             "-d", "papercode", "-Atc", "BEGIN READ ONLY; SET LOCAL ROLE pc_admin;" + WORK_SQL + "; COMMIT;"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8, check=True,
+        )
+        raw = json.loads(result.stdout)
+        if not isinstance(raw, dict):
+            return {}
+        clean = {key: raw[key] if type(raw.get(key)) in (int, float) else None
+                 for key in ("checked_at", "generated_at", "received_at")}
+        clean["state"] = raw["state"] if raw.get("state") in ("working", "vacation", "finishing") else None
+        clean["pending"] = raw["pending"] if type(raw.get("pending")) is bool else None
+        return dict(clean, active=True)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+
+
+def tick(private_compose, active_until, env_file):
+    with active_until.with_name("quota-cron.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+        work = read_work_state(active_until)
+        command = [*DOCKER, "compose", "--env-file", str(env_file), "-f", str(HERE / "compose.yaml"),
+                   "-f", str(HERE / "compose.company.yaml"), "-f", str(private_compose),
+                   "run", "--rm", "-T", "--interactive", "--name", JOB, "quota", "refresh-limits", "--probe-claude"]
+        try:
+            result = subprocess.run(command, input=json.dumps(work).encode(), stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, timeout=105)
+            return result.returncode
+        except subprocess.TimeoutExpired:
+            subprocess.run([*DOCKER, "stop", "--time", "3", JOB], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=10, check=False)
+            print("quota tick timed out", file=sys.stderr)
+            return 1
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("private_compose", type=Path)
+    parser.add_argument("active_until", type=Path)
+    parser.add_argument("env_file", type=Path)
+    args = parser.parse_args()
+    if not all(path.is_absolute() for path in (args.private_compose, args.active_until, args.env_file)):
+        parser.error("use absolute private configuration paths")
+    try:
+        return tick(args.private_compose, args.active_until, args.env_file)
+    except (OSError, subprocess.SubprocessError):
+        parser.exit(1, "quota tick failed\n")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

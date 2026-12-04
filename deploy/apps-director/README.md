@@ -97,13 +97,17 @@ shares a snapshot with the foreground Director and the company intake command.
 The snapshot expires after 15 minutes. Missing provider windows or measurements
 block intake and model calls.
 
-Run `docker compose ... run --rm quota` to publish a passive snapshot. It
-reads previously recorded Claude usage. When the operator approves a Claude
-refresh, run `docker compose ... run --rm quota refresh-limits --probe-claude`.
-The existing short Haiku probe can use the subscription. The job skips the
-probe when Codex is unconfirmed, either current Codex cap is hit, or a still
-active Claude window is at its cap. It retries a Claude probe at most once
-every ten minutes.
+Run `docker compose ... run --rm quota` to publish a passive snapshot. Use
+`quota_tick.py PRIVATE_COMPOSE ACTIVE_UNTIL_FILE ENV_FILE` in the approved NAS
+cron to enable gated Haiku refresh. The host command reads the existing
+company snapshot and newer vacation requests in a read-only PostgreSQL
+statement and sends only the work-state fields to the quota container.
+The work window stores its UNIX expiration in seconds. A missing or expired
+window permits only passive reads. The quota job requires fresh working
+state, blocks provider caps and prevents overlap. Haiku attempts are
+reserved at least 30 minutes apart and capped at 48 per rolling 24 hours,
+including failed attempts. `quota-probes.sqlite3` stores status and reported
+numeric token counts. A missing count remains unknown.
 
 Deploy the company client with a dedicated SSH profile restricted to
 `company_gate.py STATE_DIR SNAPSHOT_FILE` on the NAS. Supply the exact original

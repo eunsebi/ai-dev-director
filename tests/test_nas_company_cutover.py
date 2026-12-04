@@ -1,5 +1,8 @@
 import importlib.util
+import fcntl
 import json
+import sqlite3
+import subprocess
 import time
 from pathlib import Path
 
@@ -18,6 +21,7 @@ def load(name):
 
 gate = load("company_gate")
 limits = load("nas_limits")
+tick = load("quota_tick")
 
 
 def test_nas_intake_has_no_start_and_reuses_request(tmp_path):
@@ -52,3 +56,115 @@ def test_native_limits_do_not_probe_models_by_default(tmp_path, monkeypatch):
     snapshot["now"] -= 901
     path.write_text(json.dumps(snapshot))
     assert gate.dispatch({"action": "limits", "key": "snapshot"}, tmp_path, path)["error"]
+
+
+@pytest.mark.parametrize("override, expected", [
+    ({"active": False}, "idle"),
+    ({"generated_at": 1}, "unknown-work-state"),
+    ({"state": "vacation"}, "leave-or-pending"),
+    ({"state": "finishing"}, "leave-or-pending"),
+    ({"pending": True}, "leave-or-pending"),
+])
+def test_work_state_blocks_haiku(override, expected):
+    now = time.time()
+    work = {"active": True, "generated_at": now, "received_at": now, "checked_at": now,
+            "state": "working", "pending": False}
+    assert limits.work_permission(work, now) is None
+    assert limits.work_permission(dict(work, **override), now) == expected
+
+
+def test_probe_reserves_budget_and_records_numeric_usage(tmp_path, monkeypatch):
+    ledger = tmp_path / "quota-probes.sqlite3"
+    now = time.time()
+    counts = {"input_tokens": 120, "output_tokens": 5}
+    events = []
+
+    def probe(executable, timeout):
+        with sqlite3.connect(ledger) as db:
+            assert db.execute("SELECT status FROM quota_probe ORDER BY started_at DESC LIMIT 1").fetchone()[0] == "started"
+        assert timeout == 55
+        events.append(1)
+        return {"status": "ok", "usage": counts}
+
+    monkeypatch.setattr(limits.limits, "_probe_claude", probe)
+    assert limits.run_claude_probe(ledger, now) == "ok"
+    assert limits.run_claude_probe(ledger, now + 1799) == "probe-budget"
+    with sqlite3.connect(ledger) as db:
+        assert json.loads(db.execute("SELECT usage_json FROM quota_probe").fetchone()[0]) == counts
+        db.executemany("INSERT INTO quota_probe VALUES (?, 'started', NULL)",
+                       [(now - offset * 1400,) for offset in range(1, 48)])
+    assert limits.run_claude_probe(ledger, now + 1800) == "probe-budget"
+    assert events == [1]
+
+
+def test_work_state_reads_fixed_query_and_returns_only_fields(tmp_path, monkeypatch):
+    marker = tmp_path / "active-until"
+    now = int(time.time())
+    monkeypatch.setattr(tick.subprocess, "run", pytest.fail)
+    assert tick.read_work_state(marker) == {"active": False}
+    marker.write_text(str(now + 3600))
+    row = {"checked_at": now, "generated_at": now, "received_at": now, "state": "working",
+           "pending": False, "unneeded": "private payload"}
+
+    def read_only(cmd, **kwargs):
+        assert "default_transaction_read_only=on" in " ".join(cmd)
+        assert "BEGIN READ ONLY" in cmd[-1] and "SET LOCAL ROLE pc_admin" in cmd[-1]
+        assert "ops_snapshots" in cmd[-1] and "ops_actions" in cmd[-1]
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(row).encode())
+
+    monkeypatch.setattr(tick.subprocess, "run", read_only)
+    work = tick.read_work_state(marker)
+    assert "unneeded" not in work and limits.work_permission(work, now) is None
+
+
+def test_probe_usage_uses_only_token_counters():
+    raw = json.dumps({"type": "result", "result": "private output", "usage": {
+        "input_tokens": 120, "output_tokens": 5, "cache_read_input_tokens": 700,
+    }})
+    assert limits.limits.claude_probe_usage(raw) == {
+        "input_tokens": 120, "output_tokens": 5,
+        "cache_read_input_tokens": 700, "cache_creation_input_tokens": 0,
+    }
+
+
+def test_refresh_never_probes_at_provider_caps(tmp_path, monkeypatch):
+    now = time.time()
+    openai = {"rateLimits": {
+        "primary": {"usedPercent": 90, "windowDurationMins": 300, "resetsAt": now + 3600},
+        "secondary": {"usedPercent": 20, "windowDurationMins": 10080, "resetsAt": now + 3600},
+    }}
+    anthropic = {"checked_at": now - 2000, "status": "allowed", "windows": [
+        {"label": "주간", "used_percent": 85, "resets_at": now + 3600},
+    ]}
+    monkeypatch.setattr(limits, "codex_account", lambda executable: openai)
+    monkeypatch.setattr(limits.limits, "claude_limits", lambda period: anthropic)
+    monkeypatch.setattr(limits, "run_claude_probe", pytest.fail)
+    work = {"active": True, "generated_at": now, "received_at": now, "checked_at": now,
+            "state": "working", "pending": False}
+    path = tmp_path / "snapshot.json"
+    assert limits.refresh(path, True, work)["claude_probe"] == "codex-limit-or-unknown"
+    openai["rateLimits"]["primary"]["usedPercent"] = 20
+    assert limits.refresh(path, True, work)["claude_probe"] == "claude-limit-or-cooldown"
+
+
+def test_second_scheduled_job_does_not_start_work(tmp_path, monkeypatch):
+    monkeypatch.setattr(tick, "read_work_state", pytest.fail)
+    marker = tmp_path / "active-until"
+    with (tmp_path / "quota-cron.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert tick.tick(tmp_path / "compose.yaml", marker, tmp_path / "env") == 0
+
+
+def test_timed_out_tick_stops_only_its_own_container(tmp_path, monkeypatch):
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        if kwargs["timeout"] == 105:
+            raise subprocess.TimeoutExpired(cmd, 105)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(tick.subprocess, "run", run)
+    assert tick.tick(tmp_path / "compose.yaml", tmp_path / "active-until", tmp_path / "env") == 1
+    assert json.loads(calls[0][1]["input"]) == {"active": False}
+    assert calls[1][0][-4:] == ["stop", "--time", "3", tick.JOB]

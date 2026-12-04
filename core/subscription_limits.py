@@ -86,12 +86,35 @@ def parse_claude_stream(stdout: str) -> Optional[Dict[str, Any]]:
     return {"windows": windows, "status": info.get("status")}
 
 
-def _probe_claude(executable=None) -> None:
+def claude_probe_usage(stdout):
+    for line in reversed(stdout.splitlines()):
+        try:
+            message = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(message, dict) or message.get("type") != "result":
+            continue
+        usage = message.get("usage")
+        if not isinstance(usage, dict):
+            return None
+        required = ("input_tokens", "output_tokens")
+        optional = ("cache_creation_input_tokens", "cache_read_input_tokens")
+        if any(key not in usage for key in required):
+            return None
+        counts = {key: usage.get(key, 0) for key in (*required, *optional)}
+        if any(type(value) is not int or value < 0 for value in counts.values()):
+            return None
+        return counts
+    return None
+
+
+def _probe_claude(executable=None, timeout=PROBE_TIMEOUT):
     global _probing
     try:
         from core.env_utils import resolve_cli, get_sanitized_env
         exe = executable or resolve_cli("claude")
         entry: Dict[str, Any] = {"checked_at": _now()}
+        usage = None
         if not exe:
             entry["error"] = "Claude CLI를 찾지 못했습니다."
         else:
@@ -101,22 +124,24 @@ def _probe_claude(executable=None) -> None:
                                       "--output-format", "stream-json", "--verbose", "--no-session-persistence",
                                       "--strict-mcp-config", "--tools", ""],
                                      cwd=str(cwd), env=get_sanitized_env(), capture_output=True, text=True,
-                                     timeout=PROBE_TIMEOUT, stdin=subprocess.DEVNULL)
+                                     timeout=timeout, stdin=subprocess.DEVNULL)
                 parsed = parse_claude_stream(out.stdout)
+                usage = claude_probe_usage(out.stdout)
                 if parsed:
                     entry.update(parsed)
                 else:
                     entry["error"] = "한도 정보를 받지 못했습니다" + (f" (종료 코드 {out.returncode})" if out.returncode else "")
             except subprocess.TimeoutExpired:
                 entry["error"] = "확인 호출 시간 초과"
-            except OSError as exc:
-                entry["error"] = str(exc)[:200]
+            except OSError:
+                entry["error"] = "Claude CLI 실행 실패"
         cache = _read_cache()
         prev = cache.get("claude") or {}
         if entry.get("error") and prev.get("windows"):       # keep the last good numbers, mark them stale
             entry = {**prev, "error": entry["error"], "error_at": entry["checked_at"], "checked_at": prev.get("checked_at")}
         cache["claude"] = entry
         _write_cache(cache)
+        return {"status": "error" if entry.get("error") else "ok", "usage": usage}
     finally:
         with _lock:
             _probing = False
