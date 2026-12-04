@@ -91,6 +91,17 @@ def automatic_window(path, approvals, now):
                 if 0 < updated[approval] - now <= 43200), default=0)
 
 
+def read_database(sql):
+    """Run one fixed statement against the PaperCode database, read-only."""
+    result = subprocess.run(
+        [*DOCKER, "exec", "--env", "PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout=5000",
+         "papercode-postgres", "psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-U", "pc_owner",
+         "-d", "papercode", "-Atc", "BEGIN READ ONLY; SET LOCAL ROLE pc_admin;" + sql + "; COMMIT;"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8, check=True,
+    )
+    return json.loads(result.stdout)
+
+
 def read_work_state(active_until, auto=False):
     if not auto:
         try:
@@ -100,13 +111,7 @@ def read_work_state(active_until, auto=False):
         except (OSError, ValueError):
             return {"active": False}
     try:
-        result = subprocess.run(
-            [*DOCKER, "exec", "--env", "PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout=5000",
-             "papercode-postgres", "psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-U", "pc_owner",
-             "-d", "papercode", "-Atc", "BEGIN READ ONLY; SET LOCAL ROLE pc_admin;" + WORK_SQL + "; COMMIT;"],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8, check=True,
-        )
-        raw = json.loads(result.stdout)
+        raw = read_database(WORK_SQL)
         if not isinstance(raw, dict):
             return {}
         clean = {key: raw[key] if type(raw.get(key)) in (int, float) else None

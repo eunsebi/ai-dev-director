@@ -46,7 +46,8 @@ def dispatch(message, state, snapshot):
     if action == "submit" and result.get("ok"):
         result["message"] = "NAS Apps Director에서 사람 시작 대기"
     if action == "status" and result.get("status") == "waiting":
-        result["say"] = "NAS Apps Director에서 사람 시작 대기"
+        result["say"] = ("NAS 자동 시작 실패(재시도 없음) · 사람 확인 필요" if item.get("auto_start")
+                         else "NAS Apps Director에서 사람 시작 대기")
     return result
 
 

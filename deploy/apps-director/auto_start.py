@@ -1,0 +1,102 @@
+"""One-shot automatic start of a NAS Apps request linked to an owner approval.
+
+The host tick (auto_start_tick.py) supplies approval evidence read from the
+PaperCode database. This module checks it against the queued request and
+allows one automatic attempt per approval. Standard library only at import
+time, because the host tick imports it too.
+"""
+
+import hashlib
+import json
+import os
+import re
+import time
+import unicodedata
+
+# Must stay identical to the text the company client appends to a request.
+SUFFIX = "격리 구현과 독립 검토. 맥 시험은 별도 Discord 승인 경유. 원본 적용·배포·제출 금지."
+GATES = {"APPS-PRD": "A4 PRD 착수", "APPS-DEMO": "A4 중간 시연"}
+APPROVAL_ID = re.compile(r"A-\d{8}-\d{3}")
+DETAIL_MAX = 2500
+
+
+def normalize(text):
+    """The line cleanup PaperCode ingest applies to an approval body."""
+    lines = unicodedata.normalize("NFC", text).replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    lines = [re.sub(r"[ \t]+", " ", re.sub(r"[\x00-\x08\x0b-\x1f\x7f]+", " ", line)).strip() for line in lines]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()[:DETAIL_MAX]
+
+
+def fingerprint(approval):
+    value = [approval.get(key) for key in ("id", "mission", "title", "stage", "detail")]
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False).encode()).hexdigest()
+
+
+def matches(item, approval):
+    """True only when the queued request is exactly what the approval card showed."""
+    aid, stage = approval.get("id"), approval.get("stage")
+    project, detail = item.get("project"), approval.get("detail")
+    request = item.get("request")
+    if not (isinstance(aid, str) and APPROVAL_ID.fullmatch(aid) and stage in GATES
+            and isinstance(project, str) and isinstance(detail, str) and detail
+            and isinstance(request, str)):
+        return False
+    # The snapshot shortens the mission to 20 characters. The title keeps the full name.
+    if approval.get("mission") != project[:20] or approval.get("title") != f"[{project}] {GATES[stage]}":
+        return False
+    head, tail = f"[{aid}] ", "\n" + SUFFIX
+    if not (request.startswith(head) and request.endswith(tail)):
+        return False
+    spec = request[len(head):-len(tail)]
+    # A body at the snapshot limit may have been cut, so it cannot prove equality.
+    return len(detail) < DETAIL_MAX and normalize(spec) == detail
+
+
+def claim(ledger, approval_id, record):
+    """Reserve the single automatic attempt. False when it was already used."""
+    ledger.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(ledger / (approval_id + ".json"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return False
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(record, handle)
+        handle.flush()
+        os.fsync(handle.fileno())
+    return True
+
+
+def run(evidence, store, start_intake):
+    """Start at most one request. The caller holds the operator lock."""
+    from core import discord_intake
+    from nas_limits import work_permission
+
+    if not isinstance(evidence, dict) or not isinstance(evidence.get("approvals"), list):
+        return {"auto_start": "invalid-evidence"}
+    reason = work_permission(evidence.get("work"), time.time())
+    if reason:
+        return {"auto_start": reason}
+    if any(mission.get("status") == "RUNNING" for mission in store.all()):
+        return {"auto_start": "mission-running"}
+    ledger = discord_intake.intake_dir().parent / "auto-start"
+    approvals = [row for row in evidence["approvals"] if isinstance(row, dict)]
+    for path in sorted(discord_intake.intake_dir().glob("REQ-*.json")):
+        try:
+            item = discord_intake.load(path.stem)
+        except (OSError, ValueError):
+            continue
+        if (item.get("id") != path.stem or item.get("status") != "waiting"
+                or item.get("from") != "paperCode Apps" or item.get("auto_start")):
+            continue
+        approval = next((row for row in approvals if matches(item, row)), None)
+        if not approval:
+            continue
+        record = {"request_id": item["id"], "at": time.time(), "detail_sha256": fingerprint(approval)}
+        if not claim(ledger, approval["id"], record):
+            continue
+        # Visible to the company status reply if the start does not go through.
+        item["auto_start"] = {"approval": approval["id"], "at": record["at"]}
+        discord_intake._save(item)
+        result = start_intake(item["id"])
+        return {"auto_start": "attempted", "request_id": item["id"], "result": result}
+    return {"auto_start": "no-eligible-request"}

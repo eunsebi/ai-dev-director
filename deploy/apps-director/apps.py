@@ -27,6 +27,10 @@ def await_mission(result, store):
     return dict(result, status=mission["status"], blocked_reason=mission.get("blocked_reason"))
 
 
+# Exit status of auto-start when nothing was tried, so the host may try again.
+HELD = 75
+
+
 def start_intake(ident, store, start_goal_mission):
     from core import discord_intake
     item = discord_intake.load(ident)
@@ -58,6 +62,7 @@ def main():
     resume.add_argument("mission_id")
     intake = commands.add_parser("start-intake")
     intake.add_argument("request_id")
+    commands.add_parser("auto-start", help="evidence on standard input from auto_start_tick.py")
     args = parser.parse_args()
 
     if args.command == "refresh-limits":
@@ -81,7 +86,7 @@ def main():
         return 0
     reason = quota_hold(snapshot, time.time())
     if reason:
-        parser.exit(1, "USAGE_LIMIT_GUARD: " + reason + "\n")
+        parser.exit(HELD if args.command == "auto-start" else 1, "USAGE_LIMIT_GUARD: " + reason + "\n")
     if args.command == "limits":
         print(json.dumps(snapshot, ensure_ascii=False))
         return 0
@@ -95,7 +100,7 @@ def main():
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            parser.exit(1, "NAS Apps Director 실행 중\n")
+            parser.exit(HELD if args.command == "auto-start" else 1, "NAS Apps Director 실행 중\n")
         if args.command == "start-intake":
             try:
                 result = start_intake(args.request_id, MissionStore(), start_goal_mission)
@@ -103,7 +108,26 @@ def main():
                 parser.exit(1, "NAS Apps 접수 시작 실패\n")
             print(json.dumps(result, ensure_ascii=False))
             return 0 if result["status"] == "DONE" else 1
+        if args.command == "auto-start":
+            return run_auto_start(parser, MissionStore(), start_goal_mission)
         return run_or_resume(args, parser, MissionStore(), start_goal_mission, _mission_runner, active_session_id)
+
+
+def run_auto_start(parser, store, start_goal_mission):
+    import auto_start
+    try:
+        raw = sys.stdin.buffer.read(256 * 1024 + 1)
+        if len(raw) > 256 * 1024:
+            raise ValueError
+        outcome = auto_start.run(json.loads(raw), store,
+                                 lambda ident: start_intake(ident, store, start_goal_mission))
+    except (OSError, ValueError, KeyError, TypeError):
+        parser.exit(1, "NAS Apps 자동 시작 실패\n")
+    print(json.dumps(outcome, ensure_ascii=False))
+    if outcome["auto_start"] not in ("attempted", "no-eligible-request", "invalid-evidence"):
+        return HELD
+    result = outcome.get("result")
+    return 0 if not result or result["status"] == "DONE" else 1
 
 
 def run_or_resume(args, parser, store, start_goal_mission, mission_runner, active_session_id):

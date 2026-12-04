@@ -256,3 +256,15 @@ def test_pictures_window_requires_own_fresh_work_state_and_shares_apps_deadline(
     assert tick.read_work_state(marker, auto=True)["active"] is False
     row.update(pictures_state="working", generated_at=now - 901)
     assert tick.read_work_state(marker, auto=True)["active"] is False
+
+
+def test_status_reports_a_failed_automatic_start(tmp_path):
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "projects.json").write_text(json.dumps({"sample": {"path": "/projects/sample"}}))
+    body = {"from": "paperCode Apps", "request": "Review the fixture", "profile": "quick"}
+    key = gate.dispatch({"action": "submit", "key": "sample", "body": body}, tmp_path, tmp_path / "s.json")["id"]
+    path = data / "intake" / (key + ".json")
+    path.write_text(json.dumps(dict(json.loads(path.read_text()), auto_start={"at": 1})))
+    reply = gate.dispatch({"action": "status", "key": key}, tmp_path, tmp_path / "s.json")
+    assert "자동 시작 실패" in reply["say"] and "시작 대기" not in reply["say"]

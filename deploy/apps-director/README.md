@@ -132,5 +132,16 @@ the Mac or account for it explicitly. After the company approval is recorded,
 the operator starts a queued NAS request using
 `docker compose ... run --rm director start-intake REQ_ID`.
 Resume a paused job with its mission ID. The company client can only see status.
+
+### Automatic start after owner approval
+
+Optional and off by default. A short NAS cron job runs
+`auto_start_tick.py PRIVATE_COMPOSE CONTROL_DIR ENV_FILE`. It does nothing unless
+`CONTROL_DIR/enabled` contains `on`. It records each pending Apps instruction
+card, and after the owner's confirmation is recorded as done it runs one
+`director auto-start` container, detached from the cron job. The queued request must repeat the
+card exactly. Quota, vacation and single-run gates apply, and each approval gets
+one attempt with no retry. Paused missions still need `resume`. See the
+[rollout plan](자동-시작-적용-계획.md).
 Restore the previous company intake and remove the opt-in to revert the route.
 Preserve NAS requests and results for reconciliation before submitting again.

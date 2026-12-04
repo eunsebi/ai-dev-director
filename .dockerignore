@@ -12,6 +12,7 @@
 !deploy/
 !deploy/apps-director/
 !deploy/apps-director/apps.py
+!deploy/apps-director/auto_start.py
 !deploy/apps-director/guard.py
 !deploy/apps-director/mac_test.py
 !deploy/apps-director/nas_limits.py
