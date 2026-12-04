@@ -86,6 +86,56 @@ def parse_claude_stream(stdout: str) -> Optional[Dict[str, Any]]:
     return {"windows": windows, "status": info.get("status")}
 
 
+# `get_usage` is a control request: no user message is sent, so no model turn runs and no quota is spent (2026-12-05,
+# CLI 2.1.336: total_cost_usd 0, model_usage {}). It asks the account usage endpoint through the signed-in CLI.
+CLAUDE_USAGE_ARGS = ("-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+                     "--no-session-persistence", "--strict-mcp-config", "--tools", "", "--setting-sources", "")
+CLAUDE_USAGE_REQUEST = '{"type":"control_request","request_id":"usage","request":{"subtype":"get_usage"}}\n'
+
+
+def parse_claude_usage(stdout: str) -> Optional[Dict[str, Any]]:
+    """The get_usage reply -> {windows: [...], status}. Both account windows are required; an idle window has no reset."""
+    for line in (stdout or "").splitlines():
+        try:
+            message = json.loads(line)
+            if message["type"] != "control_response" or message["response"]["request_id"] != "usage":
+                continue
+            rate = message["response"]["response"]["rate_limits"]
+            windows = []
+            for key, label in (("five_hour", "5시간"), ("seven_day", "주간")):
+                used, reset = rate[key]["utilization"], rate[key].get("resets_at")
+                if type(used) not in (int, float) or not 0 <= used:
+                    return None
+                if reset is not None:
+                    reset = datetime.fromisoformat(reset.replace("Z", "+00:00")).timestamp()
+                elif used:
+                    return None
+                windows.append({"key": key, "label": label, "used_percent": min(float(used), 100.0),
+                                "resets_at": reset, "status": "rejected" if used >= 100 else "allowed"})
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+        rejected = any(window["status"] == "rejected" for window in windows)
+        return {"windows": windows, "status": "rejected" if rejected else "allowed"}
+    return None
+
+
+def refresh_claude_usage(executable, timeout=12) -> bool:
+    """Cache the zero-cost reading. On any failure the previous entry stays untouched."""
+    from core.env_utils import get_sanitized_env
+    try:
+        out = subprocess.run([str(executable), *CLAUDE_USAGE_ARGS], input=CLAUDE_USAGE_REQUEST, cwd=str(ROOT / "data"),
+                             env=get_sanitized_env(), capture_output=True, text=True, timeout=timeout)
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+    parsed = parse_claude_usage(out.stdout)
+    if not parsed:
+        return False
+    cache = _read_cache()
+    cache["claude"] = dict(parsed, checked_at=_now(), source="usage")
+    _write_cache(cache)
+    return True
+
+
 def claude_probe_usage(stdout):
     for line in reversed(stdout.splitlines()):
         try:

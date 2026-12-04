@@ -85,7 +85,10 @@ def codex_windows(response, now):
 
 def claude_probe_due(entry, now):
     last = max(entry.get("checked_at") or 0, entry.get("error_at") or 0)
-    if now - last < MIN_PROBE_INTERVAL:
+    # A free reading of an idle window has no reset time, which the gates need. Only a model call opens that window,
+    # so the free reading's age must not postpone it. The probe ledger still spaces and caps the paid calls.
+    idle = entry.get("source") == "usage" and any(w.get("resets_at") is None for w in entry.get("windows", []))
+    if not idle and now - last < MIN_PROBE_INTERVAL:
         return False
     has_current_window = False
     for window in entry.get("windows", []):
@@ -148,6 +151,7 @@ def refresh(path, probe_claude=False, work=None):
             codex = codex_windows(codex_account(CLI / "codex"), time.time())
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             codex = {"error": "Codex 사용량 미확인"}
+        limits.refresh_claude_usage(CLI / "claude")
         claude = limits.claude_limits(0)
         now = time.time()
         codex_windows_by_label = {window["label"]: window for window in codex.get("windows", [])}

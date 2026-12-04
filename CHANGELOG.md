@@ -1,5 +1,9 @@
 # 변경 기록
 
+## [Unreleased]
+
+- NAS 한도 갱신이 Claude 5시간·주간 사용률을 모델 호출 없이 읽습니다. 적용 계획: `deploy/apps-director/사용량-조회-적용계획.md`.
+
 ## 3.2.0 — 2026-12-04
 
 - Linux에서 Apps Director 작업을 필요할 때 실행할 수 있도록 컨테이너 구성과 운영 절차를 추가했습니다.

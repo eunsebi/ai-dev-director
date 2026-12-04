@@ -98,6 +98,10 @@ shares a snapshot with the foreground Director and the company intake command.
 The snapshot expires after 15 minutes. Missing provider windows or measurements
 block intake and model calls.
 
+Every refresh first reads both Claude windows with the CLI `get_usage` control
+request, which runs no model turn. The gated Haiku probe below remains for a
+CLI or login that cannot answer it, and for opening an idle window (0% with no
+reset time) when approved work waits.
 Run `docker compose ... run --rm quota` to publish a passive snapshot. Use
 `quota_tick.py PRIVATE_COMPOSE ACTIVE_UNTIL_FILE ENV_FILE` in the approved NAS
 cron to enable gated Haiku refresh. The host command reads the existing
