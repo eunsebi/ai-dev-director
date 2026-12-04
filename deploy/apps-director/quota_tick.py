@@ -22,26 +22,30 @@ WITH latest AS (
     FROM ops_snapshots
     WHERE kind = 'company' AND source = 'papercode-company'
     ORDER BY received_at DESC LIMIT 1
-), apps AS (
-    SELECT division->>'state' AS state
+), divisions_state AS (
+    SELECT division->>'id' AS id, division->>'state' AS state
     FROM latest, LATERAL jsonb_array_elements(
       CASE WHEN jsonb_typeof(data #> '{vacation,divisions}') = 'array'
       THEN data #> '{vacation,divisions}' ELSE '[]'::jsonb END
     ) AS divisions(division)
-    WHERE division->>'id' = 'apps'
+    WHERE division->>'id' IN ('apps', 'pictures')
+), pending_vacation AS (
+    SELECT payload->>'division' AS id
+    FROM ops_actions, latest
+    WHERE kind = 'company_vacation' AND payload->>'division' IN ('apps', 'pictures', 'all')
+      AND (status IN ('queued', 'running') OR requested_at > latest.generated_at
+           OR finished_at > latest.generated_at)
 )
 SELECT json_build_object(
     'checked_at', extract(epoch FROM statement_timestamp()),
     'generated_at', extract(epoch FROM latest.generated_at),
     'received_at', extract(epoch FROM latest.received_at),
-    'state', (SELECT CASE WHEN count(*) = 1 THEN min(state) END FROM apps),
+    'state', (SELECT CASE WHEN count(*) = 1 THEN min(state) END FROM divisions_state WHERE id = 'apps'),
     'development', latest.data #> '{app_team,development}',
-    'pending', EXISTS (
-        SELECT FROM ops_actions
-        WHERE kind = 'company_vacation' AND payload->>'division' IN ('apps', 'all')
-          AND (status IN ('queued', 'running') OR requested_at > latest.generated_at
-               OR finished_at > latest.generated_at)
-    )
+    'pending', EXISTS (SELECT FROM pending_vacation WHERE id IN ('apps', 'all')),
+    'pictures_state', (SELECT CASE WHEN count(*) = 1 THEN min(state) END FROM divisions_state WHERE id = 'pictures'),
+    'pictures_pending', EXISTS (SELECT FROM pending_vacation WHERE id IN ('pictures', 'all')),
+    'pictures_wait', latest.data->>'pictures_quota_wait'
 ) FROM latest
 """
 
@@ -113,10 +117,20 @@ def read_work_state(active_until, auto=False):
             now = time.time()
             fresh = all(clean[key] is not None and 0 <= now - clean[key] <= max_age
                         for key, max_age in (("checked_at", 120), ("generated_at", 900), ("received_at", 900)))
-            if not fresh or clean["state"] != "working" or clean["pending"] is not False:
+            if not fresh:
+                return dict(clean, active=False)
+            approvals = approved_demand(raw.get("development")) if (
+                clean["state"] == "working" and clean["pending"] is False
+            ) else set()
+            pictures = raw.get("pictures_wait")
+            if (raw.get("pictures_state") == "working" and raw.get("pictures_pending") is False
+                    and isinstance(pictures, str) and re.fullmatch(r"(?:A-\d{8}-\d{3}|(?:NEXT|S5)-C-\d{3})", pictures)):
+                approvals.add("pictures:" + pictures)
+            if not approvals:
                 return dict(clean, active=False)
             until = automatic_window(active_until.with_name("work-windows.json"),
-                                     approved_demand(raw.get("development")), now)
+                                     approvals, now)
+            return dict(clean, state="working", pending=False, active=bool(until), active_until=until)
         return dict(clean, active=bool(until), active_until=until)
     except (OSError, ValueError, subprocess.SubprocessError):
         return {}
@@ -149,7 +163,7 @@ def main():
     parser.add_argument("private_compose", type=Path)
     parser.add_argument("active_until", type=Path)
     parser.add_argument("env_file", type=Path)
-    parser.add_argument("--auto", action="store_true", help="open a bounded window for confirmed Apps work")
+    parser.add_argument("--auto", action="store_true", help="open a bounded window for eligible company work")
     args = parser.parse_args()
     if not all(path.is_absolute() for path in (args.private_compose, args.active_until, args.env_file)):
         parser.error("use absolute private configuration paths")

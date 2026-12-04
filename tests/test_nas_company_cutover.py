@@ -227,3 +227,32 @@ def test_read_only_gate_filters_quota_and_rejects_any_other_command(tmp_path, mo
     report = json.loads(capsys.readouterr().out)
     assert list(report["providers"]) == ["OPENAI"]
     assert "private" not in str(report)
+
+
+def test_pictures_window_requires_own_fresh_work_state_and_shares_apps_deadline(tmp_path, monkeypatch):
+    now = int(time.time())
+    monkeypatch.setattr(tick.time, "time", lambda: now)
+    marker = tmp_path / "active-until"
+    row = {"state": "vacation", "pending": True, "pictures_state": "working", "pictures_pending": False,
+           "pictures_wait": "NEXT-C-009"}
+
+    def query(cmd, **kwargs):
+        times = dict.fromkeys(("generated_at", "received_at", "checked_at"), now)
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(dict(times, **row)).encode())
+
+    monkeypatch.setattr(tick.subprocess, "run", query)
+    work = tick.read_work_state(marker, auto=True)
+    assert limits.work_permission(work, now) is None
+    assert "NEXT-C-009" not in str(work)
+    now += 3600
+    approval = "A-20261204-001"
+    row.update(state="working", pending=False, development=[{
+        "blocked": f"Apps 한도 갱신 대기 ({approval})", "history": f"A4 PRD 착수: {approval} · 확정",
+    }])
+    assert tick.read_work_state(marker, auto=True)["active_until"] == work["active_until"]
+    row.update(state="vacation", pictures_pending=True)
+    assert tick.read_work_state(marker, auto=True)["active"] is False
+    row.update(pictures_pending=False, pictures_state=None)
+    assert tick.read_work_state(marker, auto=True)["active"] is False
+    row.update(pictures_state="working", generated_at=now - 901)
+    assert tick.read_work_state(marker, auto=True)["active"] is False
