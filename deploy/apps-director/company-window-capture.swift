@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import ScreenCaptureKit
@@ -5,24 +6,36 @@ import ScreenCaptureKit
 @available(macOS 15.0, *)
 @main
 struct CompanyWindowCapture {
+    @MainActor
     static func main() async throws {
         let args = CommandLine.arguments
+        // A command-line process must initialize AppKit before using a window filter.
+        _ = NSApplication.shared
         if args == [args[0], "--request-permission"] {
             print(CGRequestScreenCaptureAccess() ? "Screen recording permission ready" : "Allow screen recording in System Settings and reopen the terminal")
             return
         }
-        guard args.count == 4, !args[1].isEmpty, !args[2].isEmpty,
-              CGPreflightScreenCaptureAccess() else {
+        guard args.count == 4, CGPreflightScreenCaptureAccess() else {
+            throw CaptureError.unavailable
+        }
+        let checkOnly = args[1] == "--check-window"
+        let bundleID = args[checkOnly ? 2 : 1]
+        let title = args[checkOnly ? 3 : 2]
+        guard !bundleID.isEmpty, !title.isEmpty else {
             throw CaptureError.unavailable
         }
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
         let windows = content.windows.filter {
-            $0.owningApplication?.bundleIdentifier == args[1] &&
-                ($0.title == args[2] || ($0.owningApplication?.bundleIdentifier == "com.apple.TextEdit" &&
-                  $0.title == args[2] + ".txt"))
+            $0.owningApplication?.bundleIdentifier == bundleID &&
+                ($0.title == title || (bundleID == "com.apple.TextEdit" && $0.title == title + ".txt"))
         }
         guard windows.count == 1, let window = windows.first else {
             throw CaptureError.unavailable
+        }
+        let filter = SCContentFilter(desktopIndependentWindow: window)
+        if checkOnly {
+            print("Window and capture filter ready (\(filter.contentRect.width) points).")
+            return
         }
         let configuration = SCStreamConfiguration()
         configuration.width = 1280
@@ -32,7 +45,6 @@ struct CompanyWindowCapture {
         let recording = SCRecordingOutputConfiguration()
         recording.outputURL = URL(fileURLWithPath: args[3])
         recording.outputFileType = .mov
-        let filter = SCContentFilter(desktopIndependentWindow: window)
         let stream = SCStream(filter: filter, configuration: configuration, delegate: nil)
         let delegate = Completion()
         let output = SCRecordingOutput(configuration: recording, delegate: delegate)
