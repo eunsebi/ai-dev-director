@@ -7,13 +7,19 @@ import ScreenCaptureKit
 struct CompanyWindowCapture {
     static func main() async throws {
         let args = CommandLine.arguments
+        if args == [args[0], "--request-permission"] {
+            print(CGRequestScreenCaptureAccess() ? "Screen recording permission ready" : "Allow screen recording in System Settings and reopen the terminal")
+            return
+        }
         guard args.count == 4, !args[1].isEmpty, !args[2].isEmpty,
               CGPreflightScreenCaptureAccess() else {
             throw CaptureError.unavailable
         }
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
         let windows = content.windows.filter {
-            $0.owningApplication?.bundleIdentifier == args[1] && $0.title == args[2]
+            $0.owningApplication?.bundleIdentifier == args[1] &&
+                ($0.title == args[2] || ($0.owningApplication?.bundleIdentifier == "com.apple.TextEdit" &&
+                  $0.title == args[2] + ".txt"))
         }
         guard windows.count == 1, let window = windows.first else {
             throw CaptureError.unavailable

@@ -243,7 +243,7 @@ def approval_settings(config):
     return origin, token
 
 
-def tick(config):
+def tick(config, mailbox_transport=None):
     state = Path(config["state"])
     if not state.is_absolute() or state.is_symlink() or state.stat().st_mode & 0o077:
         raise ValueError("private Mac state directory required")
@@ -253,6 +253,8 @@ def tick(config):
         except BlockingIOError:
             return
         def call(message):
+            if mailbox_transport is not None:
+                return mailbox_transport(message)
             return ssh_call(config["ssh_host"], message, config.get("ssh_config"))
 
         manifests = [item for item in call({"action": "list"}) if item["app"] in config["apps"]]

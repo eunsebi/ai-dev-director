@@ -37,7 +37,9 @@ class TrialRunner:
         payload = {"app": app, "request": str(request_id), "expiresAt": expires.isoformat()}
         if source:
             payload.update(source)
-        reply = self.post("company-request" if company else "request", payload)
+        if company and not source:
+            raise ValueError("company requests require a source binding")
+        reply = self.post("request", payload)
 
         if reply.get("request") != str(request_id):
             raise ValueError("unexpected request confirmation")
