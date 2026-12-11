@@ -206,6 +206,8 @@ def collect(home, busy, console=False):
 def publish(control, home, busy, force=False, console=None):
     """Write the status snapshot when it changed or every few minutes (the page treats 10 minutes as stale)."""
     data = collect(home, busy, CONSOLE in container_names() if console is None else console)
+    policy = load(control / "console-policy.json") or {}
+    data["console_forced_until"] = policy.get("until") if data["console"] else None
     body = json.dumps(data, ensure_ascii=False, sort_keys=True)
     digest = hashlib.sha256(body.encode()).hexdigest()
     mark = control / "button-snapshot.sha256"

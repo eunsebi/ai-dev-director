@@ -1,4 +1,4 @@
-# Read-only web console, only while a mission runs (console_tick.py starts and stops it).
+# Read-only web console, during a mission or a time-limited preview (console_tick.py starts and stops it).
 # No published port: the PaperCode admin app reaches it on the internal network that the
 # PaperCode compose file creates (apps-console, internal). Logins, projects and the
 # Mac mailbox and the limits folder (it holds private cron files) are not mounted;

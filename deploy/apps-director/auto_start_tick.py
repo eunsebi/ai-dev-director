@@ -12,6 +12,7 @@ import fcntl
 import json
 import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -181,12 +182,12 @@ def main():
         button_failed = False
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         button_failed = True
-    # Read-only web console: up while a Director job runs, down otherwise.
+    # Read-only web console: process manual requests and follow Director jobs.
     try:
         values = buttons.env_values(args.env_file)
         console_tick.tick(args.env_file, args.control_dir, Path(values["APPS_DIRECTOR_HOME"]))
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
-        pass  # the console is a convenience; the next tick tries again
+        print("console tick failed; will retry on the next tick", file=sys.stderr)
     try:
         code = tick(args.private_compose, args.control_dir, args.env_file, detach=True)
     except (OSError, ValueError, subprocess.SubprocessError):

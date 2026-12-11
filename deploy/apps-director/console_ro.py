@@ -1,8 +1,8 @@
-"""Read-only copy of the 8081 console for the NAS Apps Director, up only while a mission runs.
+"""Read-only copy of the 8081 console for the NAS Apps Director, used for missions and time-limited previews.
 
-console_tick.py starts it (compose.console.yaml) when a Director job container is running and
-stops it afterwards; it also exits on its own once the mission lock has been free for a few
-minutes, or after a hard cap. It serves the console files and the GET views the stage polls.
+console_tick.py starts it (compose.console.yaml) for an active job or an admin preview.
+Automatic sessions exit after the mission lock has been free for a few minutes or after
+a hard cap. Previews use a fixed deadline even when there is no mission. It serves the console files and the GET views the stage polls.
 Every other request is refused: the admin page buttons stay the only way to act. Data and runs
 are mounted read-only, the login home is not mounted, and every string that leaves is masked.
 Reached only through the PaperCode admin proxy on an internal Docker network (no published port).
@@ -25,6 +25,7 @@ sys.path.insert(0, str(ROOT))
 
 PORT = int(os.environ.get("DIRECTOR_CONSOLE_PORT", "8081"))
 IDLE_EXIT = int(os.environ.get("DIRECTOR_CONSOLE_IDLE", "180"))
+FORCED_UNTIL = int(os.environ.get("DIRECTOR_CONSOLE_FORCED_UNTIL", "0"))
 MAX_AGE = int(os.environ.get("DIRECTOR_CONSOLE_MAX", str(8 * 3600)))
 LOCK = Path(os.environ.get("DIRECTOR_CONSOLE_LOCK") or ROOT / "data" / "operator.lock")
 STATIC = {"/": "index.html", "/console.js": "console.js", "/console.css": "console.css",
@@ -179,6 +180,13 @@ class Handler(BaseHTTPRequestHandler):
 def watchdog(server, started):
     idle_since = None
     while True:
+        now = time.time()
+        if FORCED_UNTIL:
+            if now >= FORCED_UNTIL:
+                server.shutdown()
+                return
+            time.sleep(min(30, FORCED_UNTIL - now))
+            continue
         time.sleep(30)
         now = time.time()
         if mission_running():

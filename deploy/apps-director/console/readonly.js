@@ -16,7 +16,7 @@
   addEventListener('DOMContentLoaded', () => {
     const note = document.createElement('div');
     note.id = 'readonly-note';
-    note.textContent = 'NAS Apps Director · 읽기 전용 콘솔 (미션이 끝나면 자동으로 닫힙니다 · 시작·재개는 관리 화면 버튼)';
+    note.textContent = 'NAS Apps Director · 읽기 전용 콘솔 (켜기·끄기와 미션 시작·재개는 관리 화면에서)';
     document.body.prepend(note);
     for (const id of ['top-project', 'btn-halt', 'btn-shutdown', 'chat-send', 'chat-text', 'tab-workshop', 'attention-go']) {
       const el = document.getElementById(id);

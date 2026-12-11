@@ -146,7 +146,7 @@ one attempt with no retry. Paused missions still need `resume`. See the
 Restore the previous company intake and remove the opt-in to revert the route.
 Preserve NAS requests and results for reconciliation before submitting again.
 
-### Read-only web console while a mission runs
+### Read-only web console
 
 `compose.console.yaml` runs `console_ro.py`: the 8081 console files plus the GET
 views the stage polls, nothing else (other methods get 405, chat, intake and
@@ -156,11 +156,19 @@ masked for secrets and host addresses. Limits: 160 MB, 0.25 CPU, 64 processes. S
 `APPS_DIRECTOR_CONSOLE_IMAGE` in the cron env file to an image built from this
 revision.
 
-The auto-start cron runs `console_tick.py` each tick. It starts the console
-(`apps-director-console`) while a Director job container runs (button, auto
-start or a manual `compose run director`) and stops it on the first tick
-without one. The console also exits by itself after the operator lock has been
-free for 3 minutes, or after 8 hours. The button snapshot carries `console`.
+The existing two-minute auto-start cron starts `apps-director-console` for a
+Director job container (button, auto start or manual compose run). In automatic
+mode the console exits after the operator lock has been free for three minutes,
+or after eight hours. The same cron consumes the console on/off requests in
+`ops_actions`. A forced preview uses the claim time plus 60 minutes as its
+deadline and the console enforces that deadline itself. Manual stop or expiry
+closes the console for the rest of the current mission. The button snapshot
+carries `console` and `console_forced_until` (Unix seconds).
+
+Before updating the cron scripts, apply PaperCode migration
+`0035_apps_director_console_controls` and build the updated console image. Use
+the same private env file and schedule. The main Director job image does not
+need a rebuild for this change.
 
 No port is published. The container joins the external network `apps-console`,
 which the PaperCode compose file creates as internal and attaches only to the
