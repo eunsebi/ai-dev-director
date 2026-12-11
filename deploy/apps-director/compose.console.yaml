@@ -1,10 +1,12 @@
 # Read-only web console, only while a mission runs (console_tick.py starts and stops it).
 # No published port: the PaperCode admin app reaches it on the internal network that the
 # PaperCode compose file creates (apps-console, internal). Logins, projects and the
-# Mac mailbox are not mounted; data, runs and limits are read-only.
+# Mac mailbox and the limits folder (it holds private cron files) are not mounted;
+# data and runs are read-only. APPS_DIRECTOR_CONSOLE_IMAGE names an image that
+# contains console_ro.py, so the Director image itself stays as it is.
 services:
   console:
-    image: ${APPS_DIRECTOR_COMPANY_IMAGE:-apps-director:local}
+    image: ${APPS_DIRECTOR_CONSOLE_IMAGE:?}
     init: true
     user: "3000:3000"
     cap_drop: [ALL]
@@ -29,11 +31,6 @@ services:
       - type: bind
         source: ${APPS_DIRECTOR_HOME:?}/runs
         target: /opt/director/runs
-        read_only: true
-        bind: {create_host_path: false}
-      - type: bind
-        source: ${APPS_DIRECTOR_HOME:?}/limits
-        target: /limits
         read_only: true
         bind: {create_host_path: false}
 

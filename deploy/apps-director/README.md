@@ -150,9 +150,11 @@ Preserve NAS requests and results for reconciliation before submitting again.
 
 `compose.console.yaml` runs `console_ro.py`: the 8081 console files plus the GET
 views the stage polls, nothing else (other methods get 405, chat, intake and
-Solomon views are empty). Data, runs and limits are mounted read-only, the login
-home is not mounted, SQLite is opened immutable, and every response string is
-masked for secrets and host addresses. Limits: 160 MB, 0.25 CPU, 64 processes.
+Solomon views are empty). Data and runs are mounted read-only, the login home and
+the limits folder are not mounted (the limits panel stays empty), SQLite is opened immutable, and every response string is
+masked for secrets and host addresses. Limits: 160 MB, 0.25 CPU, 64 processes. Set
+`APPS_DIRECTOR_CONSOLE_IMAGE` in the cron env file to an image built from this
+revision.
 
 The auto-start cron runs `console_tick.py` each tick. It starts the console
 (`apps-director-console`) while a Director job container runs (button, auto
