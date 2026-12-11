@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 
 import auto_start
+import buttons
 import quota_tick
 
 JOB = "apps-director-auto-start"
@@ -173,10 +174,18 @@ def main():
     args = parser.parse_args()
     if not all(path.is_absolute() for path in (args.private_compose, args.control_dir, args.env_file)):
         parser.error("use absolute private configuration paths")
+    # Admin page buttons first: they work whether or not the automatic start switch is on.
+    try:
+        buttons.tick(args.private_compose, args.control_dir, args.env_file, detach=True)
+        button_failed = False
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        button_failed = True
     try:
         code = tick(args.private_compose, args.control_dir, args.env_file, detach=True)
     except (OSError, ValueError, subprocess.SubprocessError):
         parser.exit(1, "auto start tick failed\n")
+    if button_failed:
+        parser.exit(1, "button tick failed\n")
     return code
 
 
