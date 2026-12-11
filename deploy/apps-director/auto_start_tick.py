@@ -17,6 +17,7 @@ from pathlib import Path
 
 import auto_start
 import buttons
+import console_tick
 import quota_tick
 
 JOB = "apps-director-auto-start"
@@ -180,6 +181,12 @@ def main():
         button_failed = False
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         button_failed = True
+    # Read-only web console: up while a Director job runs, down otherwise.
+    try:
+        values = buttons.env_values(args.env_file)
+        console_tick.tick(args.env_file, args.control_dir, Path(values["APPS_DIRECTOR_HOME"]))
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        pass  # the console is a convenience; the next tick tries again
     try:
         code = tick(args.private_compose, args.control_dir, args.env_file, detach=True)
     except (OSError, ValueError, subprocess.SubprocessError):

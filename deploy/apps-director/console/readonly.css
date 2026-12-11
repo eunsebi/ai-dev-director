@@ -1,0 +1,10 @@
+/* NAS 읽기 전용 콘솔: 조작 버튼·입력창을 숨긴다 (readonly.js와 함께) */
+.readonly #btn-halt, .readonly #btn-shutdown, .readonly #tab-workshop, .readonly #composer,
+.readonly #role-menu, .readonly #project-menu, .readonly #attention-go, .readonly #workshop,
+.readonly .delivery-actions, .readonly .pipe-ask button { display: none !important; }
+.readonly #top-project { pointer-events: none; }
+#readonly-note {
+  position: fixed; left: 50%; bottom: 10px; transform: translateX(-50%); z-index: 9999;
+  max-width: calc(100vw - 32px); padding: 6px 14px; border-radius: 999px;
+  background: rgba(20, 24, 32, .82); color: #f3f5f8; font: 12px/1.4 system-ui, sans-serif; text-align: center;
+}

@@ -23,6 +23,7 @@ import quota_tick
 JOB = "apps-director-button"
 OTHER_JOBS = ("apps-director-auto-start", JOB)
 RUNNER = "nas-apps-director"
+CONSOLE = "apps-director-console"
 KINDS = {"apps_director_start": "start-intake", "apps_director_resume": "resume"}
 REQUEST_ID = re.compile(r"REQ-\d{14}-[a-f0-9]{6}")
 MISSION_ID = re.compile(r"MSN-\d{12}-[0-9A-F]{8}")
@@ -108,10 +109,14 @@ def load(path):
         return None
 
 
-def containers_running():
+def container_names():
     result = subprocess.run([*quota_tick.DOCKER, "ps", "--format", "{{.Names}}"], stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, timeout=10, check=True)
-    return bool(set(result.stdout.decode().split()) & set(OTHER_JOBS))
+    return set(result.stdout.decode().split())
+
+
+def containers_running(names=None):
+    return bool((container_names() if names is None else names) & set(OTHER_JOBS))
 
 
 def limits_reason(snapshot_path, now=None):
@@ -176,7 +181,7 @@ def tail(path, count):
     return [clean(line, 240) for line in lines[-count:]]
 
 
-def collect(home, busy):
+def collect(home, busy, console=False):
     intakes = [load(path) for path in sorted((home / "data/intake").glob("REQ-*.json"), reverse=True)[:30]]
     missions = [load(path) for path in (home / "data/missions").glob("MSN-*.json")]
     missions = sorted((m for m in missions if m and MISSION_ID.fullmatch(str(m.get("mission_id")))),
@@ -189,6 +194,8 @@ def collect(home, busy):
                "lines": tail(folder / "logs/run.log", LOG_LINES) if folder else []}
     return {
         "busy": busy,
+        # Read-only web console (console_tick.py): the admin page links to it only while it is up.
+        "console": console,
         "intakes": [intake_view(i) for i in intakes
                     if i and REQUEST_ID.fullmatch(str(i.get("id"))) and i.get("from") == "paperCode Apps"],
         "missions": [mission_view(m, busy) for m in missions],
@@ -196,9 +203,9 @@ def collect(home, busy):
     }
 
 
-def publish(control, home, busy, force=False):
+def publish(control, home, busy, force=False, console=None):
     """Write the status snapshot when it changed or every few minutes (the page treats 10 minutes as stale)."""
-    data = collect(home, busy)
+    data = collect(home, busy, CONSOLE in container_names() if console is None else console)
     body = json.dumps(data, ensure_ascii=False, sort_keys=True)
     digest = hashlib.sha256(body.encode()).hexdigest()
     mark = control / "button-snapshot.sha256"
@@ -301,8 +308,9 @@ def tick(private_compose, control, env_file, detach=False):
             # A button run is still going: keep the page fresh, take nothing new.
             publish(control, home, True)
             return 0
-        busy = containers_running()
-        publish(control, home, busy)
+        names = container_names()
+        busy = containers_running(names)
+        publish(control, home, busy, console=CONSOLE in names)
         actions = quota_tick.read_database(PEEK_SQL)
         if busy or not isinstance(actions, list) or not actions or not isinstance(actions[0], dict):
             return 0

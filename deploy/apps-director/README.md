@@ -145,3 +145,22 @@ one attempt with no retry. Paused missions still need `resume`. See the
 [rollout plan](자동-시작-적용-계획.md).
 Restore the previous company intake and remove the opt-in to revert the route.
 Preserve NAS requests and results for reconciliation before submitting again.
+
+### Read-only web console while a mission runs
+
+`compose.console.yaml` runs `console_ro.py`: the 8081 console files plus the GET
+views the stage polls, nothing else (other methods get 405, chat, intake and
+Solomon views are empty). Data, runs and limits are mounted read-only, the login
+home is not mounted, SQLite is opened immutable, and every response string is
+masked for secrets and host addresses. Limits: 160 MB, 0.25 CPU, 64 processes.
+
+The auto-start cron runs `console_tick.py` each tick. It starts the console
+(`apps-director-console`) while a Director job container runs (button, auto
+start or a manual `compose run director`) and stops it on the first tick
+without one. The console also exits by itself after the operator lock has been
+free for 3 minutes, or after 8 hours. The button snapshot carries `console`.
+
+No port is published. The container joins the external network `apps-console`,
+which the PaperCode compose file creates as internal and attaches only to the
+admin app. The admin app proxies `GET {ADMIN}/ops/apps-director/console/…`
+after its usual Access and session checks.
