@@ -6,6 +6,12 @@ from datetime import datetime, timezone
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 
 
+def source_test_evidence(platform, source_sha, result):
+    """Format a validated source-bound trial without asserting a device test."""
+    return {"platform": platform, "build_fingerprint": source_sha,
+            "passed": result["status"] == "passed", "real_device_confirmed": False}
+
+
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args):
         return None

@@ -44,6 +44,7 @@ def intake(tmp_path, monkeypatch):
     folder = tmp_path / "data/intake"
     folder.mkdir(parents=True)
     monkeypatch.setenv("DIRECTOR_INTAKE_DIR", str(folder))
+    monkeypatch.setattr(auto_start, "registered", lambda item: True)
 
     def add(suffix="aaaaaa", **override):
         ident = "REQ-20261205000000-" + suffix
@@ -61,7 +62,7 @@ def evidence(**work):
     now = time.time()
     state = {"active": True, "checked_at": now, "generated_at": now, "received_at": now,
              "state": "working", "pending": False}
-    return {"work": dict(state, **work), "approvals": [card()]}
+    return {"work": dict(state, **work), "approvals": [card(body_sha256=auto_start.body_fingerprint(SPEC))]}
 
 
 def starter(folder, events, status="started"):
@@ -127,13 +128,13 @@ def test_unapproved_request_is_left_alone(intake, override):
 ])
 def test_card_must_describe_the_request(override):
     item = {"project": "sample", "request": request_text()}
-    assert auto_start.matches(item, card())
-    assert not auto_start.matches(item, card(**override))
+    assert auto_start.matches(item, evidence()["approvals"][0])
+    assert not auto_start.matches(item, dict(evidence()["approvals"][0], **override))
 
 
 def test_long_project_name_matches_on_the_full_title():
     name = "a" * 28
-    row = card(mission=name[:20], title=f"[{name}] A4 PRD 착수")
+    row = card(mission=name[:20], title=f"[{name}] A4 PRD 착수", body_sha256=auto_start.body_fingerprint(SPEC))
     assert auto_start.matches({"project": name, "request": request_text()}, row)
     assert not auto_start.matches({"project": name[:-1] + "b", "request": request_text()}, row)
 
@@ -171,16 +172,17 @@ def database(status="확정", blocked="Apps 한도 갱신 대기 (%s) · NAS App
     state = {"checked_at": now, "generated_at": now, "received_at": now, "state": "working", "pending": False,
              "development": [{"blocked": blocked, "history": f"A4 PRD 착수: {AID} · 확정"}]}
     return {"work": dict(state, **work), "approvals": [card(status)],
-            "decisions": [{"approval": AID, "decision": d, "status": s} for d, s in decisions]}
+            "decisions": [{"approval": AID, "decision": d, "status": s, "requested_at": now,
+                           "body_sha256": auto_start.body_fingerprint(SPEC)} for d, s in decisions]}
 
 
 @pytest.fixture
 def host(tmp_path, monkeypatch):
     control = tmp_path / "control"
     control.mkdir()
-    (control / "enabled").write_text("on\n")
     state = {"row": database("대기", decisions=()), "runs": []}
     monkeypatch.setattr(tick.quota_tick, "read_database", lambda sql: state["row"])
+    monkeypatch.setattr(tick, "enough_memory", lambda: True)
 
     def run(command, **kwargs):
         state["runs"].append((command, json.loads(kwargs["input"])))
@@ -195,10 +197,8 @@ def host(tmp_path, monkeypatch):
     return state
 
 
-@pytest.mark.parametrize("switch", [None, "", "off", "1"])
-def test_switch_is_off_by_default(host, monkeypatch, switch):
-    path = host["control"] / "enabled"
-    path.unlink() if switch is None else path.write_text(switch)
+def test_pause_stops_work_before_reading_database(host, monkeypatch):
+    (host["control"] / "paused").touch()
     monkeypatch.setattr(tick.quota_tick, "read_database", pytest.fail)
     assert host["once"]() == 0 and not host["runs"]
 
@@ -232,16 +232,104 @@ def test_host_requires_owner_confirmation_and_waiting_work(host, change):
     assert not host["runs"]
 
 
-def test_card_changed_or_never_seen_pending_is_refused(host):
+def test_fast_confirmation_uses_decision_body_digest_without_a_pending_pin(host):
     host["row"] = database()
+    host["row"]["decisions"][0].pop("body_sha256")
     host["once"]()
     assert not host["runs"]
+    host["row"] = database()
+    host["once"]()
+    assert len(host["runs"]) == 1
+    assert not (host["control"] / "auto-start-pins.json").exists()
+
+
+def test_card_changed_since_pending_is_refused(host):
     host["row"] = database("대기", decisions=())
     host["once"]()
     host["row"] = database()
     host["row"]["approvals"] = [card(detail="바뀐 본문")]
     host["once"]()
     assert not host["runs"]
+
+
+def test_pause_resumes_only_live_demand_and_never_replays_a_used_decision(host):
+    host["once"]()
+    host["row"] = database()
+    pause = host["control"] / "paused"
+    pause.touch()
+    assert host["once"]() == 0
+    pause.unlink()
+    live = host["row"]
+    host["row"] = database(blocked="개발 완료")
+    assert host["once"]() == 0
+    assert not host["runs"]
+    host["row"] = live
+    assert host["once"]() == 0 and len(host["runs"]) == 1
+    pause.touch()
+    host["once"]()
+    pause.unlink()
+    assert host["once"]() == 0 and len(host["runs"]) == 1
+
+
+def test_old_confirmations_are_not_replayed_on_first_unpaused_tick(host):
+    host["row"] = database()
+    host["row"]["decisions"][0]["requested_at"] -= 1
+    assert host["once"]() == 0 and not host["runs"]
+
+
+def test_planning_card_title_and_current_history_are_accepted(host):
+    host["row"]["approvals"] = [card("대기", title="[sample] A4 기획 승인")]
+    host["once"]()
+    host["row"] = database()
+    host["row"]["work"]["development"][0]["history"] = f"A4 기획 승인: {AID} · 확정"
+    host["row"]["approvals"] = [card(title="[sample] A4 기획 승인")]
+    assert host["once"]() == 0 and len(host["runs"]) == 1
+    assert auto_start.matches({"project": "sample", "request": request_text()}, host["runs"][0][1]["approvals"][0])
+
+
+def test_low_memory_blocks_launch_without_consuming_the_decision(host, monkeypatch):
+    host["once"]()
+    host["row"] = database()
+    monkeypatch.setattr(tick, "enough_memory", lambda: False)
+    assert host["once"]() == 0 and not host["runs"]
+    assert not (host["control"] / "attempted").exists()
+
+
+def test_unregistered_or_unconfigured_project_cannot_be_claimed(intake, monkeypatch):
+    ident = intake()
+    monkeypatch.setattr(auto_start, "registered", lambda item: False)
+    assert auto_start.run(evidence(), Store(), pytest.fail) == {
+        "auto_start": "project-verification-unavailable", "request_id": ident}
+    assert not (intake.folder.parent / "auto-start").exists()
+
+
+def test_host_requires_verification_setup_before_selecting_project(tmp_path):
+    (tmp_path / "data").mkdir()
+    project = tmp_path / "projects/sample"
+    project.mkdir(parents=True)
+    registry = tmp_path / "data/projects.json"
+    entry = {"path": "/projects/sample", "verification_command": ["test-tool"]}
+    registry.write_text(json.dumps({"sample": entry}))
+    assert not tick.project_ready(tmp_path, card())
+    registry.write_text(json.dumps({"sample": dict(entry, mac_source=["Sources/**"])}))
+    assert tick.project_ready(tmp_path, card())
+
+
+@pytest.mark.parametrize("short,weekly,allowed", [(84, 84, True), (85, 0, False), (0, 85, False)])
+def test_automatic_quota_uses_stricter_intersection(short, weekly, allowed):
+    now = time.time()
+    provider = {"checked_at": now, "status": "allowed", "windows": [
+        {"label": label, "used_percent": used, "resets_at": now + 60}
+        for label, used in (("5시간", short), ("주간", weekly))]}
+    snapshot = {"providers": {"OPENAI": provider, "ANTHROPIC": provider}}
+    assert (auto_start.quota_reason(snapshot, now) is None) is allowed
+
+
+def test_exact_decision_digest_rejects_normalization_equivalent_body(intake):
+    changed = SPEC.replace("하나를   고친다", "하나를 고친다")
+    assert auto_start.normalize(changed) == auto_start.normalize(SPEC)
+    intake(request=request_text(changed))
+    assert auto_start.run(evidence(), Store(), pytest.fail)["auto_start"] == "no-eligible-request"
 
 
 def test_busy_run_keeps_pinning_but_starts_nothing(host):
@@ -315,4 +403,6 @@ def test_evidence_statement_runs_on_postgres(tmp_path):
         shutil.rmtree(base, ignore_errors=True)
     assert raw["work"]["state"] == "working" and raw["work"]["pending"] is False
     assert raw["approvals"] == [card()]
-    assert raw["decisions"] == [{"approval": AID, "decision": "confirm", "status": "done"}]
+    assert raw["decisions"][0] == {"approval": AID, "decision": "confirm", "status": "done",
+                                   "body_sha256": None, "requested_at": raw["decisions"][0]["requested_at"]}
+    assert type(raw["decisions"][0]["requested_at"]) in (float, int)

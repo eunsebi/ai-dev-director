@@ -18,7 +18,7 @@
 
 허용 프로젝트: ~/.config/director-intake/projects.json  {"eodiya": {"path": "/abs/path", "name": "어디야"}}
 """
-import json, os, re, secrets, shlex, subprocess, sys
+import hashlib, json, os, re, secrets, shlex, subprocess, sys
 from datetime import datetime
 from pathlib import Path
 
@@ -28,6 +28,7 @@ INTAKE = Path(os.environ.get("DIRECTOR_INTAKE_DIR") or DIRECTOR / "data" / "inta
 MISSIONS = DIRECTOR / "data" / "missions"
 PROJECTS = Path(os.environ.get("DIRECTOR_INTAKE_PROJECTS") or HOME / ".config" / "director-intake" / "projects.json")
 ID_RE = re.compile(r"^REQ-\d{14}-[0-9a-f]{6}$")
+APPROVED_REQUEST = re.compile(r"^\[(A-\d{8}-\d{3})\] ")
 MAX_WAITING, MAX_PER_DAY = 10, 20
 SECRET = re.compile(r"Bearer [A-Za-z0-9_-]{20,}|(PASSWORD|[Pp]ass(word|wd)?|비밀번호|비번)\s*[:=]\s*\S{6,}|sk-[A-Za-z0-9_-]{20,}"
                     r"|gh[po]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|pcn_[A-Za-z0-9_-]{30,}|PRIVATE KEY-----|AKIA[0-9A-Z]{16}")
@@ -48,7 +49,9 @@ def projects():
         raw = json.loads(PROJECTS.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
-    return {k: v for k, v in (raw or {}).items() if re.fullmatch(r"[a-z0-9-]{1,30}", str(k)) and isinstance(v, dict) and v.get("path")}
+    if not isinstance(raw, dict):
+        return {}
+    return {k: v for k, v in raw.items() if re.fullmatch(r"[a-z0-9-]{1,30}", str(k)) and isinstance(v, dict) and v.get("path")}
 
 
 def items():
@@ -81,7 +84,8 @@ def mission_info(mid):
 def submit(project):
     proj = projects().get(project)
     if not proj:
-        out({"ok": False, "error": "허용되지 않은 프로젝트입니다", "allowed": sorted(projects())}, 2)
+        out({"ok": False, "reason": "unregistered-project", "error": "Director에 등록되지 않은 프로젝트입니다",
+             "allowed": sorted(projects())}, 2)
     raw = sys.stdin.read(16 * 1024 + 1)
     if len(raw) > 16 * 1024:
         out({"ok": False, "error": "요청이 너무 깁니다(16KB)"}, 2)
@@ -100,17 +104,33 @@ def submit(project):
     profile = body.get("profile") if sender == "paperCode Apps" else None
     if profile is not None and profile not in ("quick", "standard", "deep"):
         out({"ok": False, "error": "Apps profile: quick, standard 또는 deep 필요"}, 2)
+    request_sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    approval = APPROVED_REQUEST.match(text) if sender == "paperCode Apps" else None
+    if sender == "paperCode Apps" and "request_sha256" in body and body["request_sha256"] != request_sha:
+        out({"ok": False, "reason": "body-fingerprint-mismatch", "error": "확정한 요청과 접수 본문의 지문이 다릅니다"}, 2)
     all_items = items()
+    if approval:
+        previous = next((i for i in all_items if i.get("from") == sender and
+                         str(i.get("request", "")).startswith(approval[0])), None)
+        if previous and (previous.get("request") != text or previous.get("project") != project
+                         or previous.get("profile") != profile):
+            out({"ok": False, "reason": "body-fingerprint-mismatch",
+                 "error": "이미 접수된 결재의 앱·본문 또는 실행 설정이 다릅니다"}, 2)
     # 같은 요청을 한 번 더 보내면(재시도 등) 새로 만들지 않고 기다리는 접수 번호를 돌려준다
     same = next((i for i in all_items if (i.get("status") == "waiting" or sender == i.get("from") == "paperCode Apps") and i.get("project") == project and i.get("request") == text), None)
     if same:
-        out({"ok": True, "id": same["id"], "duplicate": True, "project": proj.get("name", project),
+        out({"ok": True, "id": same["id"], "duplicate": True, "reason": "duplicate", "project": proj.get("name", project),
              "message": f"이미 접수된 요청입니다({same['id']}). 맥 Director 작업실 「디스코드 접수함」에서 [시작]을 누르면 됩니다."})
+    hold = os.environ.get("DIRECTOR_APPS_INTAKE_HOLD") if sender == "paperCode Apps" else None
+    if hold == "vacation":
+        out({"ok": False, "reason": "vacation", "error": "Apps 휴가 중이거나 휴가 요청이 대기 중입니다"}, 3)
+    if hold and hold.startswith("usage-limit:"):
+        out({"ok": False, "reason": "usage-limit", "error": hold.split(":", 1)[1]}, 3)
     today = datetime.now().strftime("%Y%m%d")
     if sum(1 for i in all_items if i.get("status") == "waiting") >= MAX_WAITING:
-        out({"ok": False, "error": f"시작을 기다리는 접수가 {MAX_WAITING}개입니다. Director에서 먼저 처리하세요"}, 3)
+        out({"ok": False, "reason": "waiting-limit", "error": f"시작을 기다리는 접수가 {MAX_WAITING}개입니다. Director에서 먼저 처리하세요"}, 3)
     if sum(1 for i in all_items if str(i.get("id", "")).startswith(f"REQ-{today}")) >= MAX_PER_DAY:
-        out({"ok": False, "error": f"오늘은 {MAX_PER_DAY}개까지 접수할 수 있습니다"}, 3)
+        out({"ok": False, "reason": "daily-limit", "error": f"오늘은 {MAX_PER_DAY}개까지 접수할 수 있습니다"}, 3)
     ident = f"REQ-{datetime.now():%Y%m%d%H%M%S}-{secrets.token_hex(3)}"
     item = {"id": ident, "project": project, "project_path": str(Path(proj["path"]).resolve()), "request": text, "from": sender or None,
             "received_at": datetime.now().isoformat(timespec="seconds"), "status": "waiting", "via": "openclaw-vm"}

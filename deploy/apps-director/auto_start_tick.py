@@ -1,6 +1,6 @@
 """Short NAS cron entry point for owner-approved automatic Apps starts.
 
-Off unless CONTROL_DIR/enabled contains "on". Each run remembers what the
+On by default. CONTROL_DIR/paused stops new launches. Each run remembers what the
 pending Apps approval cards show. When the owner has confirmed one of them and
 the company is waiting for its start, it runs one Director container, which
 checks the queued request against that evidence. The run is detached because
@@ -11,6 +11,7 @@ import argparse
 import fcntl
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -32,7 +33,8 @@ SELECT json_build_object(
         WHERE kind = 'company' AND source = 'papercode-company'
         ORDER BY received_at DESC LIMIT 1),
     'decisions', (SELECT coalesce(json_agg(json_build_object(
-            'approval', payload->>'approval', 'decision', payload->>'decision', 'status', status)), '[]'::json)
+            'approval', payload->>'approval', 'decision', payload->>'decision', 'status', status,
+            'body_sha256', payload->>'body_sha256', 'requested_at', extract(epoch FROM requested_at))), '[]'::json)
         FROM ops_actions
         WHERE kind = 'company_decision' AND status <> 'failed'
           AND requested_at > now() - interval '30 days')
@@ -40,11 +42,36 @@ SELECT json_build_object(
 """
 
 
-def enabled(control):
+def paused(control):
     try:
-        return (control / "enabled").read_text(encoding="utf-8").strip() == "on"
-    except (OSError, UnicodeError):
+        (control / "paused").lstat()
+    except FileNotFoundError:
         return False
+    return True
+
+
+def activation_time(control):
+    """Remember the first deployment tick so historical decisions cannot launch."""
+    path = control / "auto-start-baseline.json"
+    try:
+        since = json.loads(path.read_bytes())["since"]
+    except FileNotFoundError:
+        since = time.time()
+        staging = path.with_suffix(".tmp")
+        staging.write_text(json.dumps({"since": since}), encoding="utf-8")
+        os.replace(staging, path)
+    if type(since) not in (int, float) or not 0 < since <= time.time():
+        raise ValueError("invalid auto-start baseline")
+    return since
+
+
+def enough_memory():
+    try:
+        status = Path("/proc/meminfo").read_text(encoding="ascii")
+    except OSError:
+        return False
+    available = re.search(r"^MemAvailable:\s+(\d+)\s+kB$", status, re.M)
+    return bool(available and int(available[1]) >= 3 * 1024 * 1024)
 
 
 def _rows(value):
@@ -73,20 +100,32 @@ def pin_pending(control, approvals):
     return updated
 
 
-def confirmed(approvals, decisions, development, pins):
-    """Cards the owner confirmed, unchanged since pending, whose request awaits a start."""
-    waiting = quota_tick.approved_demand([
-        row for row in _rows(development)
-        if isinstance(row.get("blocked"), str) and "시작 대기" in row["blocked"]
-    ])
+def confirmed(approvals, decisions, development, pins, activated_at):
+    """Only accept a post-cutover decision with a digest of the displayed body."""
+    waiting = set()
+    for row in _rows(development):
+        blocked, history = row.get("blocked"), row.get("history")
+        if not isinstance(blocked, str) or not isinstance(history, str) or "시작 대기" not in blocked:
+            continue
+        demand = re.match(r"^Apps 한도 갱신 대기 \((A-\d{8}-\d{3})\)(?:$| · )", blocked)
+        if demand and any(f"{label}: {demand[1]} · 확정" in history.split(" / ")
+                          for labels in auto_start.GATES.values() for label in labels):
+            waiting.add(demand[1])
     result = []
     for row in approvals:
         aid = row.get("id")
         if not isinstance(aid, str) or aid not in waiting or row.get("status") != "확정":
             continue
-        made = {(d.get("decision"), d.get("status")) for d in decisions if d.get("approval") == aid}
-        if made == {("confirm", "done")} and pins.get(aid) == auto_start.fingerprint(row):
-            result.append({key: row.get(key) for key in ("id", "mission", "title", "stage", "detail")})
+        made = [d for d in decisions if d.get("approval") == aid]
+        if len(made) != 1 or made[0].get("decision") != "confirm" or made[0].get("status") != "done":
+            continue
+        sha, requested = made[0].get("body_sha256"), made[0].get("requested_at")
+        if (not isinstance(sha, str) or not auto_start.SHA.fullmatch(sha)
+                or type(requested) not in (int, float) or not activated_at <= requested <= time.time()
+                or aid in pins and pins[aid] != auto_start.fingerprint(row)):
+            continue
+        card = {key: row.get(key) for key in ("id", "mission", "title", "stage", "detail")}
+        result.append(dict(card, body_sha256=sha))
     return result
 
 
@@ -111,6 +150,8 @@ def detached():
 def start(command, control, work, approval):
     """Run the container for one approval and remember that it was used."""
     # Kept here because the company container can write the Director data folder.
+    if paused(control) or not enough_memory():
+        return 0
     used = control / "attempted"
     if not auto_start.claim(used, approval["id"], {"at": time.time()}):
         return 0
@@ -125,14 +166,33 @@ def start(command, control, work, approval):
     return code
 
 
-def tick(private_compose, control, env_file, detach=False):
-    if not enabled(control):
+def project_ready(state, approval):
+    title = approval.get("title")
+    if not isinstance(title, str):
+        return False
+    found = re.fullmatch(r"\[([a-z][a-z0-9-]{0,29})\] (.+)", title)
+    if not found or found[2] not in auto_start.GATES.get(approval.get("stage"), ()):
+        return False
+    app = found[1]
+    try:
+        entry = json.loads((state / "data/projects.json").read_bytes())[app]
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+    path = state / "projects" / app
+    return (isinstance(entry, dict) and entry.get("path") == f"/projects/{app}"
+            and path.is_dir() and not path.is_symlink() and auto_start.verification_ready(entry, mac=True))
+
+
+def tick(private_compose, control, env_file, detach=False, state=None):
+    if paused(control):
         return 0
+    control.mkdir(mode=0o700, exist_ok=True)
     with (control / "auto-start-pins.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return 0
+        activated_at = activation_time(control)
         raw = quota_tick.read_database(EVIDENCE_SQL)
         if not isinstance(raw, dict) or not isinstance(raw.get("work"), dict):
             raise ValueError("company evidence missing")
@@ -140,8 +200,10 @@ def tick(private_compose, control, env_file, detach=False):
         # Pins are kept during a running mission too, so a later card is not missed.
         pins = pin_pending(control, approvals)
     work = work_state(raw["work"])
-    ready = [row for row in confirmed(approvals, _rows(raw.get("decisions")), raw["work"].get("development"), pins)
-             if not (control / "attempted" / (row["id"] + ".json")).exists()]
+    ready = [row for row in confirmed(approvals, _rows(raw.get("decisions")),
+                                     raw["work"].get("development"), pins, activated_at)
+             if not (control / "attempted" / (row["id"] + ".json")).exists()
+             and (state is None or project_ready(state, row))]
     if not ready or work.get("state") != "working" or work.get("pending") is not False:
         return 0
     with (control / "auto-start-run.lock").open("a") as lock:
@@ -149,7 +211,7 @@ def tick(private_compose, control, env_file, detach=False):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return 0
-        if not enabled(control):
+        if paused(control):
             return 0
         files = [quota_tick.HERE / "compose.yaml", quota_tick.HERE / "compose.mac.yaml",
                  quota_tick.HERE / "compose.company.yaml", private_compose]
@@ -176,20 +238,26 @@ def main():
     args = parser.parse_args()
     if not all(path.is_absolute() for path in (args.private_compose, args.control_dir, args.env_file)):
         parser.error("use absolute private configuration paths")
-    # Admin page buttons first: they work whether or not the automatic start switch is on.
+    args.control_dir.mkdir(mode=0o700, exist_ok=True)
+    # The pause only affects new automatic launches.
     try:
         buttons.tick(args.private_compose, args.control_dir, args.env_file, detach=True)
         button_failed = False
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         button_failed = True
     # Read-only web console: process manual requests and follow Director jobs.
+    state = None
     try:
         values = buttons.env_values(args.env_file)
-        console_tick.tick(args.env_file, args.control_dir, Path(values["APPS_DIRECTOR_HOME"]))
+        state = Path(values["APPS_DIRECTOR_HOME"])
+        if not state.is_absolute():
+            raise ValueError("APPS_DIRECTOR_HOME must be absolute")
+        console_tick.tick(args.env_file, args.control_dir, state)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         print("console tick failed; will retry on the next tick", file=sys.stderr)
     try:
-        code = tick(args.private_compose, args.control_dir, args.env_file, detach=True)
+        code = tick(args.private_compose, args.control_dir, args.env_file, detach=True,
+                    state=state) if state and state.is_absolute() else 1
     except (OSError, ValueError, subprocess.SubprocessError):
         parser.exit(1, "auto start tick failed\n")
     if button_failed:

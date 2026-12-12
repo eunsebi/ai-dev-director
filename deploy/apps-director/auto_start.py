@@ -15,8 +15,9 @@ import unicodedata
 
 # Must stay identical to the text the company client appends to a request.
 SUFFIX = "격리 구현과 독립 검토. 맥 시험은 별도 Discord 승인 경유. 원본 적용·배포·제출 금지."
-GATES = {"APPS-PRD": "A4 PRD 착수", "APPS-DEMO": "A4 중간 시연"}
+GATES = {"APPS-PRD": ("A4 기획 승인", "A4 PRD 착수"), "APPS-DEMO": ("A4 중간 시연",)}
 APPROVAL_ID = re.compile(r"A-\d{8}-\d{3}")
+SHA = re.compile(r"[0-9a-f]{64}")
 DETAIL_MAX = 2500
 
 
@@ -32,6 +33,23 @@ def fingerprint(approval):
     return hashlib.sha256(json.dumps(value, ensure_ascii=False).encode()).hexdigest()
 
 
+def body_fingerprint(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def quota_reason(snapshot, now):
+    from core.apps_flow import quota_hold
+
+    reason = quota_hold(snapshot, now)
+    if reason:
+        return reason
+    for provider in ("ANTHROPIC", "OPENAI"):
+        window = {window["label"]: window for window in snapshot["providers"][provider]["windows"]}["5시간"]
+        if window["used_percent"] >= 85:
+            return f"{provider} 5시간 {window['used_percent']}%"
+    return None
+
+
 def matches(item, approval):
     """True only when the queued request is exactly what the approval card showed."""
     aid, stage = approval.get("id"), approval.get("stage")
@@ -42,14 +60,16 @@ def matches(item, approval):
             and isinstance(request, str)):
         return False
     # The snapshot shortens the mission to 20 characters. The title keeps the full name.
-    if approval.get("mission") != project[:20] or approval.get("title") != f"[{project}] {GATES[stage]}":
+    if (approval.get("mission") not in (project, project[:20])
+            or approval.get("title") not in {f"[{project}] {label}" for label in GATES[stage]}):
         return False
     head, tail = f"[{aid}] ", "\n" + SUFFIX
     if not (request.startswith(head) and request.endswith(tail)):
         return False
     spec = request[len(head):-len(tail)]
     # A body at the snapshot limit may have been cut, so it cannot prove equality.
-    return len(detail) < DETAIL_MAX and normalize(spec) == detail
+    return (len(detail) < DETAIL_MAX and normalize(spec) == detail
+            and approval.get("body_sha256") == body_fingerprint(spec))
 
 
 def claim(ledger, approval_id, record):
@@ -64,6 +84,30 @@ def claim(ledger, approval_id, record):
         handle.flush()
         os.fsync(handle.fileno())
     return True
+
+
+def registered(item):
+    from pathlib import Path
+    from core.discord_intake import projects
+
+    app = item.get("project")
+    path = Path("/projects") / str(app)
+    entry = projects().get(app) or {}
+    return (entry.get("path") == str(path) and item.get("project_path") == str(path)
+            and path.is_dir() and not path.is_symlink()
+            and verification_ready(entry, bool(os.environ.get("DIRECTOR_APPS_MAC_MAILBOX"))))
+
+
+def verification_ready(entry, mac):
+    command = entry.get("verification_command")
+    if (not isinstance(command, list) or not command
+            or not all(isinstance(arg, str) and arg.strip() and "\x00" not in arg for arg in command)):
+        return False
+    if not mac:
+        return True
+    allow = entry.get("mac_source")
+    return (isinstance(allow, list) and bool(allow)
+            and all(isinstance(pattern, str) and pattern and pattern not in ("*", "**") for pattern in allow))
 
 
 def run(evidence, store, start_intake):
@@ -91,6 +135,8 @@ def run(evidence, store, start_intake):
         approval = next((row for row in approvals if matches(item, row)), None)
         if not approval:
             continue
+        if not registered(item):
+            return {"auto_start": "project-verification-unavailable", "request_id": item["id"]}
         record = {"request_id": item["id"], "at": time.time(), "detail_sha256": fingerprint(approval)}
         if not claim(ledger, approval["id"], record):
             continue

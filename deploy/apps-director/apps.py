@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 from core.apps_flow import project, quota_hold
+from core.apps_mac_exchange import export_development_result
 from core.discord_intake import projects
 from core.subscription_limits import APPS_LIMITS_ENV, external_apps_snapshot
 
@@ -29,6 +30,17 @@ def await_mission(result, store):
 
 # Exit status of auto-start when nothing was tried, so the host may try again.
 HELD = 75
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def with_development_result(result, app, intake_id=None):
+    mission_id = result.get("mission_id")
+    if mission_id:
+        try:
+            result["development_result"] = export_development_result(ROOT, mission_id, app=app, intake_id=intake_id)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            result.update(development_result=None, result_reason="development-evidence-unavailable")
+    return result
 
 
 def start_intake(ident, store, start_goal_mission):
@@ -44,8 +56,8 @@ def start_intake(ident, store, start_goal_mission):
         item.update(status="started", mission_id=previous["mission_id"], started_at=previous["created_at"])
         discord_intake._save(item)
     if previous:
-        return {"status": previous["status"], "mission_id": previous["mission_id"]}
-    return await_mission(discord_intake.start(ident, start_goal_mission), store)
+        return with_development_result({"status": previous["status"], "mission_id": previous["mission_id"]}, app, ident)
+    return with_development_result(await_mission(discord_intake.start(ident, start_goal_mission), store), app, ident)
 
 
 def main():
@@ -84,7 +96,11 @@ def main():
     if args.command == "refresh-limits":
         print(json.dumps(snapshot, ensure_ascii=False))
         return 0
-    reason = quota_hold(snapshot, time.time())
+    if args.command == "auto-start":
+        from auto_start import quota_reason
+        reason = quota_reason(snapshot, time.time())
+    else:
+        reason = quota_hold(snapshot, time.time())
     if reason:
         parser.exit(HELD if args.command == "auto-start" else 1, "USAGE_LIMIT_GUARD: " + reason + "\n")
     if args.command == "limits":
@@ -153,7 +169,7 @@ def run_or_resume(args, parser, store, start_goal_mission, mission_runner, activ
             result.update(status=mission["status"], blocked_reason=mission.get("blocked_reason"))
     else:
         result = await_mission(start_goal_mission(str(path), args.goal, profile="quick", source=source), store)
-    print(json.dumps(result, ensure_ascii=False))
+    print(json.dumps(with_development_result(result, app), ensure_ascii=False))
     return 0 if result["status"] == "DONE" else 1
 
 

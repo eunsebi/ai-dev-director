@@ -20,6 +20,9 @@ MAX_MESSAGE = 24 * 1024 * 1024
 MAX_FILES = 2000
 APP = re.compile(r"[a-z][a-z0-9-]{0,29}")
 SHA = re.compile(r"[0-9a-f]{64}")
+MISSION = re.compile(r"MSN-\d{12}-[0-9A-F]{8}")
+RUN = re.compile(r"RUN-\d{12}-[0-9A-F]{32}")
+MOBILE_PLATFORMS = {"ios", "android"}
 SENSITIVE = re.compile(r"(?im)-----BEGIN [^-\r\n]*PRIVATE KEY-----|\b(?:gh[pousr]_[a-z\d]{20,}|sk-[a-z\d_-]{20,}|AKIA[A-Z\d]{16})\b|^\s*(?:[a-z\d_]*(?:token|password|secret|api_key|private_key))\s*=\s*['\"][^'\"\n]{8,}['\"]")
 
 
@@ -162,13 +165,13 @@ def write_json(path, data):
     atomic_write(path, json.dumps(data, ensure_ascii=False).encode())
 
 
-def publish(mailbox, app, stage, root, allow, manifest_path, goal=""):
+def publish(mailbox, app, stage, root, allow, manifest_path, goal="", platform=None):
     if not APP.fullmatch(app) or stage not in ("baseline", "changed"):
         raise ValueError("invalid Mac verification scope")
     data = bundle(root, allow)
     sha = digest(data)
     old = read_json(manifest_path) if manifest_path.exists() else None
-    if old and old["sourceSha256"] == sha:
+    if old and (old["sourceSha256"], old.get("platform")) == (sha, platform):
         directory = mailbox / request_id(old["request"])
         if not (directory / "request.json").exists():
             write_json(directory / "request.json", old)
@@ -195,6 +198,8 @@ def publish(mailbox, app, stage, root, allow, manifest_path, goal=""):
     manifest = {"app": app, "request": str(uuid4()), "stage": stage, "sourceSha256": sha,
                 "changeSummary": summary[:500],
                 "expiresAt": (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat()}
+    if platform in MOBILE_PLATFORMS:
+        manifest["platform"] = platform
     scan(manifest["changeSummary"].encode())
     directory = mailbox / manifest["request"]
     directory.mkdir(mode=0o700)
@@ -231,9 +236,17 @@ def validate_result(result, manifest):
 
 
 def verify_remote(mailbox, app, stage, worktree, allow, run_dir, goal=""):
+    from core.discord_intake import projects_file
+
+    try:
+        registry = read_json(projects_file())
+        configured = registry[app].get("mac_platform")
+        platform = configured if isinstance(configured, str) and configured in MOBILE_PLATFORMS else None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        platform = None
     try:
         manifest = publish(Path(mailbox), app, stage, Path(worktree), allow,
-                           Path(run_dir) / f"mac-{stage}.json", goal=goal)
+                           Path(run_dir) / f"mac-{stage}.json", goal=goal, platform=platform)
         path = Path(mailbox) / manifest["request"] / "result.json"
         if not path.exists():
             raise MacTestPending(f"맥 시험 Discord 승인·결과 대기 ({stage}, {manifest['request']})")
@@ -253,3 +266,62 @@ def verify_remote(mailbox, app, stage, worktree, allow, run_dir, goal=""):
         "test": {"executed": True, "passed": ok, "output": ""},
         "mac_trial": result,
     }
+
+
+def export_development_result(state, mission_id, *, app, intake_id=None):
+    """Rebuild the company result from the identified mission's current evidence."""
+    from core.apps_mac_runner import source_test_evidence
+
+    if not isinstance(mission_id, str) or not MISSION.fullmatch(mission_id) or not APP.fullmatch(app):
+        return None
+    try:
+        mission = read_json(state / "data/missions" / f"{mission_id}.json")
+    except FileNotFoundError:
+        return None
+    if (mission.get("mission_id") != mission_id or mission.get("source") != f"apps:{app}"
+            or (intake_id is not None and mission.get("request_id") != intake_id)):
+        return None
+    steps = mission.get("steps") or []
+    step = steps[-1] if steps else {}
+    last = step.get("result") or {}
+    run_id = step.get("run_id")
+    verification, manifest = {}, {}
+    if isinstance(run_id, str) and RUN.fullmatch(run_id) and last.get("run_id") == run_id:
+        run = state / "runs" / run_id
+        try:
+            verification = read_json(run / "verification.json")
+            manifest = read_json(run / "mac-changed.json")
+        except (FileNotFoundError, ValueError):
+            pass
+    test = verification.get("test") or {}
+    counts = verification.get("test_counts") or {}
+    test_pass = (verification.get("passed") is True and test.get("executed") is True
+                 and test.get("passed") is True and type(counts.get("passed")) is int
+                 and counts["passed"] > 0 and type(counts.get("failed")) is int and counts["failed"] == 0)
+    passed = (mission.get("status") == "DONE" and last.get("review_verdict") == "pass"
+              and last.get("final_state") == "PASS" and test_pass)
+    evidence = []
+    platform, sha = manifest.get("platform"), manifest.get("sourceSha256")
+    if "mac_trial" in verification or "mac_trial" in last:
+        try:
+            trial = verification["mac_trial"]
+            if (manifest["stage"] != "changed" or manifest["app"] != app or last.get("mac_trial") != trial
+                    or not isinstance(sha, str) or not SHA.fullmatch(sha)):
+                raise ValueError("Mac trial does not match the changed source manifest")
+            request_id(manifest["request"])
+            validate_result(trial, manifest)
+        except (ValueError, KeyError, TypeError):
+            passed = False
+        else:
+            passed = passed and trial["status"] == "passed"
+            if isinstance(platform, str) and platform in MOBILE_PLATFORMS:
+                proof = source_test_evidence(platform, sha, trial)
+                evidence.append(dict(proof, app_key=app, mission_id=mission_id, passed=passed))
+    record = {"schema": 1, "app_key": app, "mission_id": mission_id, "status": mission.get("status"),
+              "intake_id": mission.get("request_id"), "independent_review": last.get("review_verdict"),
+              "test_status": "PASS" if test_pass else "FAIL" if test.get("executed") is True else "UNVERIFIED",
+              "passed": passed, "updated_at": mission.get("updated_at"), "evidence": evidence}
+    folder = state / "data/apps-results"
+    folder.mkdir(mode=0o700, exist_ok=True)
+    write_json(folder / f"{mission_id}.json", record)
+    return record
