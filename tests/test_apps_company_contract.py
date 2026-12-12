@@ -50,6 +50,73 @@ def test_registration_is_dry_runnable_idempotent_and_reversible(state):
     assert register(state)["registration"] == "registered"
 
 
+def test_registration_fills_default_verification_but_keeps_operator_values(state):
+    import auto_start
+
+    path = state / "data/projects.json"
+    assert register(state)["registration"] == "registered"
+    entry = json.loads(path.read_bytes())["sample"]
+    assert entry["verification_command"] == register_project.DEFAULT_VERIFICATION
+    assert entry["mac_source"] == register_project.DEFAULT_MAC_SOURCE
+    assert entry["verification_template"] == register_project.TEMPLATE
+    assert auto_start.verification_ready(entry, mac=True)
+    # An entry from an earlier tool version is completed on retry, without replacing operator values.
+    registry = json.loads(path.read_bytes())
+    registry["sample"] = {"name": "sample", "path": "/projects/sample", "mac_source": ["App/*"]}
+    path.write_text(json.dumps(registry))
+    assert register(state)["registration"] == "already-registered"
+    entry = json.loads(path.read_bytes())["sample"]
+    assert entry["mac_source"] == ["App/*"] and entry["verification_command"] == register_project.DEFAULT_VERIFICATION
+    # Operator-registered projects (no tool record) are never edited.
+    (state / "projects/manual/.git").mkdir(parents=True)
+    registry = json.loads(path.read_bytes())
+    registry["manual"] = {"path": "/projects/manual"}
+    path.write_text(json.dumps(registry))
+    assert register(state, "manual")["registration"] == "already-registered"
+    assert json.loads(path.read_bytes())["manual"] == {"path": "/projects/manual"}
+    # An operator-edited entry needs a manual check; a template-only entry rolls back.
+    with pytest.raises(ValueError):
+        register_project.transaction(state, "sample", rollback=True)
+    assert register(state, "fresh")["registration"] == "registered"
+    assert register_project.transaction(state, "fresh", rollback=True)["registration"] == "rolled-back"
+
+
+def _repo(path, files):
+    import subprocess
+    path.mkdir()
+    subprocess.run(["git", "init", "-q", str(path)], check=True)
+    for name, text in files.items():
+        (path / name).parent.mkdir(parents=True, exist_ok=True)
+        (path / name).write_text(text)
+    return path
+
+
+def _verify(path):
+    import subprocess
+    from core.verifier import Verifier
+
+    script = Path(__file__).resolve().parents[1] / "deploy/apps-director/verify_app.py"
+    result = subprocess.run([sys.executable, str(script)], cwd=path, capture_output=True, text=True, timeout=120)
+    return result.returncode, Verifier._parse_test_counts(result.stdout + result.stderr)
+
+
+def test_default_verification_runs_nas_tests_and_reports_counts(tmp_path):
+    ok = _repo(tmp_path / "ok", {
+        "test_core.py": "import unittest\nclass T(unittest.TestCase):\n    def test_a(self): pass\n    def test_b(self): pass\n",
+        "logic.test.mjs": "import test from 'node:test';\ntest('x', () => {});\n"})
+    code, counts = _verify(ok)
+    assert code == 0 and counts["passed"] == 3 and counts["failed"] == 0
+    bad = _repo(tmp_path / "bad", {"test_core.py": "import unittest\nclass T(unittest.TestCase):\n"
+                                                   "    def test_a(self): self.fail('x')\n    def test_b(self): pass\n"})
+    code, counts = _verify(bad)
+    assert code == 1 and counts["failed"] == 1 and counts["passed"] == 1
+    empty = _repo(tmp_path / "empty", {"Sources/App/main.swift": "print(1)\n"})
+    code, counts = _verify(empty)
+    assert code == 1 and counts["passed"] == 0
+    leaked = _repo(tmp_path / "leaked", {"test_core.py": "import unittest\n", ".env": "X=1\n"})
+    assert _verify(leaked)[0] == 1
+
+
 @pytest.mark.parametrize("app", ["../escape", "9app", "A", "a" * 31])
 def test_invalid_keys_cannot_register(state, app):
     with pytest.raises(ValueError):

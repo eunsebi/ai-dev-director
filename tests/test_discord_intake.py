@@ -41,7 +41,8 @@ def test_only_listed_commands_run(env):
 
 
 def test_submit_validates_project_text_and_secrets(env):
-    assert ssh(env, "submit papercode", "로그인 고쳐줘")[1]["error"].startswith("허용되지 않은")
+    unregistered = ssh(env, "submit papercode", "로그인 고쳐줘")[1]
+    assert unregistered["reason"] == "unregistered-project" and not unregistered["ok"]
     assert not ssh(env, "submit eodiya", "짧음")[1]["ok"]
     assert not ssh(env, "submit eodiya", "x" * 4001)[1]["ok"]
     assert "비밀값" in ssh(env, "submit eodiya", json.dumps({"request": "토큰은 Bearer abcdefghijklmnopqrstuvwxyz0123 이야"}))[1]["error"]

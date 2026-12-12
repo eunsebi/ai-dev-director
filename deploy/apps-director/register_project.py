@@ -20,6 +20,34 @@ def git(path, *args):
         env=env, timeout=10, stderr=subprocess.PIPE, text=True).strip()
 
 
+# Filled in when the company registers a new app and the operator has not set its own values.
+# The command is the Director-owned script in the job image, not a file the builder can edit.
+TEMPLATE = "apps-default-v1"
+DEFAULT_VERIFICATION = ["python3", "/opt/director/deploy/apps-director/verify_app.py"]
+# Narrow Mac handoff patterns for a Swift package or an Android Gradle app. The bundle
+# still drops credential files and the Mac applies its own allowlist.
+DEFAULT_MAC_SOURCE = [
+    "Package.swift", "Package.resolved", "Sources/*", "Tests/*",
+    "settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts",
+    "gradle/libs.versions.toml", "app/build.gradle", "app/build.gradle.kts", "app/src/*",
+]
+
+
+def with_template(entry):
+    """Add the default verification settings that are missing. Operator values are kept."""
+    filled = dict(entry)
+    added = False
+    if not filled.get("verification_command"):
+        filled["verification_command"] = list(DEFAULT_VERIFICATION)
+        added = True
+    if not filled.get("mac_source"):
+        filled["mac_source"] = list(DEFAULT_MAC_SOURCE)
+        added = True
+    if added:
+        filled.setdefault("verification_template", TEMPLATE)
+    return filled
+
+
 def registry_data(state):
     path = state / "data/projects.json"
     if path.parent.resolve() != path.parent or path.is_symlink():
@@ -74,6 +102,11 @@ def transaction(state, app, *, dry_run=False, rollback=False):
             return undo(app, entry, target, path, registry, record_path, record)
         if app in registry:
             check_registered(registry[app], entry, target)
+            if record and record["status"] in ("prepared", "registered"):
+                # Only entries this tool created receive the template on a retry.
+                completed = with_template(registry[app])
+                if completed != registry[app]:
+                    write_json(path, dict(registry, **{app: completed}))
             if record and record["status"] == "prepared":
                 write_json(record_path, dict(record, status="registered"))
             return reply(app, entry, "already-registered")
@@ -100,7 +133,7 @@ def transaction(state, app, *, dry_run=False, rollback=False):
         check_seed(target if target.exists() else staging, record["head"])
         if not target.exists():
             staging.rename(target)
-        write_json(path, dict(registry, **{app: entry}))
+        write_json(path, dict(registry, **{app: with_template(entry)}))
         write_json(record_path, dict(record, status="registered"))
         return reply(app, entry, "registered")
 
@@ -126,7 +159,7 @@ def undo(app, entry, target, path, registry, record_path, record):
         if app in registry or target.exists():
             raise ValueError("되돌리기 이후의 변경을 확인해야 합니다")
         return reply(app, entry, "rolled-back")
-    if app in registry and registry[app] != record["entry"]:
+    if app in registry and registry[app] not in (record["entry"], with_template(record["entry"])):
         raise ValueError("등록 항목이 변경되어 수동 확인이 필요합니다")
     for request in (path.parent / "intake").glob("REQ-*.json"):
         if read_json(request).get("project") == app:
