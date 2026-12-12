@@ -10,6 +10,8 @@ from core import limit_guard, role_settings
 from core.apps_mac_runner import TrialRunner
 
 
+DEFAULT_VERIFICATION = ["python3", "/opt/director/deploy/apps-director/verify_app.py"]
+
 def project(mission):
     source = mission.get("source") or ""
     return source[5:] if re.fullmatch(r"apps:[a-z][a-z0-9-]{0,29}", source) else None
