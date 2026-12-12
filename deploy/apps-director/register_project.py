@@ -31,6 +31,7 @@ DEFAULT_MAC_SOURCE = [
     "settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts",
     "gradle/libs.versions.toml", "app/build.gradle", "app/build.gradle.kts", "app/src/*",
 ]
+DEFAULT_MAC_PLATFORM = "ios"
 
 
 def with_template(entry):
@@ -42,6 +43,11 @@ def with_template(entry):
         added = True
     if not filled.get("mac_source"):
         filled["mac_source"] = list(DEFAULT_MAC_SOURCE)
+        added = True
+    if not filled.get("mac_platform"):
+        # Company apps ship to iOS and Android. The Mac trial covers the Xcode side the NAS cannot build;
+        # the Mac receiver entry itself is added only after the app's Mac-use approval.
+        filled["mac_platform"] = DEFAULT_MAC_PLATFORM
         added = True
     if added:
         filled.setdefault("verification_template", TEMPLATE)

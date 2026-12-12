@@ -33,7 +33,11 @@ in the mounted state directories for review.
 The optional `compose.mac.yaml` overlay uses a private NAS mailbox supplied by
 `APPS_DIRECTOR_MAC_MAILBOX`. It is shared by the on-demand Director and a
 restricted SSH command on the NAS. No container port is published.
-Configure `mac_source` on each opted-in project in `data/projects.json`.
+Configure `mac_source` on each opted-in project in `data/projects.json`. Projects registered by the company template (`verification_template`) also get `mac_platform` (default `ios`) and,
+before their first Mac trial, one Mac-use approval (`apps-mac-setup`) per app. The Mac receiver handles it only when its
+config has `setup_templates` (for example `{"ios": {"command": ["/usr/bin/xcrun", "swift", "test"], "timeout": 600}}`);
+on approval it adds `apps[<app>] = {source, command, ..., "setup": "apps-mac-setup"}` to the same config file and never
+replaces an entry the operator wrote. Until then the mission stays blocked with 「맥 사용 결재 대기」.
 Use narrow file patterns and review the allowed source for credentials before
 enabling the app. A bundle excludes local environment files, credential file
 types and hidden tool state, and rejects links, unsafe paths and recognized

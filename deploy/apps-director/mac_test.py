@@ -18,6 +18,7 @@ from core.apps_mac_exchange import (
     APP, MAX_MESSAGE, SHA, extract, read_json, request_id, validate_result, write_json,
 )
 from core.apps_mac_runner import TrialRunner
+from core import apps_mac_setup
 from core.company_mac_jobs import ARTIFACT_MAX, CAPTURE, JOBS, RENDER, artifact, summary as company_summary
 
 MAILBOX_COMMAND = "mac-mailbox-v1"
@@ -173,10 +174,12 @@ def execute_company(kind, settings, folder):
     return {"status": "passed", "passed": 1, **evidence}
 
 
-def receive_one(manifest, apps, state, trial, call):
+def receive_one(manifest, apps, state, trial, call, setup=None):
+    """setup: (config_path, templates) when this Mac accepts new-app Mac-use approvals."""
     app, rid, sha = (manifest[key] for key in ("app", "request", "sourceSha256"))
     request_id(rid)
-    if not APP.fullmatch(app) or not SHA.fullmatch(sha) or app not in apps:
+    is_setup = app == apps_mac_setup.SETUP
+    if not APP.fullmatch(app) or not SHA.fullmatch(sha) or (app not in apps and not (is_setup and setup)):
         return "unregistered"
     identity = {"request": rid, "sourceSha256": sha}
     result_path = state / (rid + ".json")
@@ -189,10 +192,11 @@ def receive_one(manifest, apps, state, trial, call):
     if expires.tzinfo is None or not isinstance(summary, str) or not 1 <= len(summary) <= 500:
         raise ValueError("invalid request metadata")
     company = app in JOBS
-    if company != (manifest.get("stage") == "company"):
+    if company != (manifest.get("stage") == "company") or is_setup != (manifest.get("stage") == apps_mac_setup.STAGE):
         raise ValueError("wrong Mac job type")
     if company and summary != company_summary(app, summary.split(" · ", 1)[0]):
         raise ValueError("wrong company Mac approval description")
+    target = apps_mac_setup.target(manifest, setup[1]) if is_setup else None
     approval = {}
     evidence = {"app": app, **identity, "approvedAt": None, "passed": 0, "failed": 0}
     registered = (
@@ -207,9 +211,14 @@ def receive_one(manifest, apps, state, trial, call):
             with tempfile.TemporaryDirectory(prefix="mac-test-", dir=state) as temporary:
                 folder = Path(temporary)
                 encoded = call({"action": "fetch", **identity})
-                allow = ["capture.txt" if app == CAPTURE else "input.mp4"] if company else apps[app]["source"]
+                allow = (["capture.txt" if app == CAPTURE else "input.mp4"] if company else
+                         [apps_mac_setup.PAYLOAD] if is_setup else apps[app]["source"])
                 extract(base64.b64decode(encoded, validate=True), sha, folder, allow)
-                evidence.update(execute_company(app, apps[app], folder) if company else execute(apps[app], folder))
+                if is_setup:
+                    apps_mac_setup.apply(setup[0], folder, *target, setup[1])
+                    evidence.update(status="passed", passed=1, failed=0)
+                else:
+                    evidence.update(execute_company(app, apps[app], folder) if company else execute(apps[app], folder))
         except (OSError, ValueError, KeyError, zipfile.BadZipFile):
             print("Mac 시험 소스 또는 실행 확인 실패", file=sys.stderr)
         finally:
@@ -218,7 +227,7 @@ def receive_one(manifest, apps, state, trial, call):
     decision = "expired" if registered.get("decision") == "expired" else trial.claim(
         app, rid, expires, lambda: False, run, record=approval.update, source_sha=sha,
     )
-    if decision in ("expired", "consumed") or (company and decision == "hold"):
+    if decision in ("expired", "consumed") or ((company or is_setup) and decision == "hold"):
         evidence["status"] = decision
         write_json(result_path, evidence)
     if result_path.exists():
@@ -243,7 +252,7 @@ def approval_settings(config):
     return origin, token
 
 
-def tick(config, mailbox_transport=None):
+def tick(config, mailbox_transport=None, config_path=None):
     state = Path(config["state"])
     if not state.is_absolute() or state.is_symlink() or state.stat().st_mode & 0o077:
         raise ValueError("private Mac state directory required")
@@ -257,7 +266,10 @@ def tick(config, mailbox_transport=None):
                 return mailbox_transport(message)
             return ssh_call(config["ssh_host"], message, config.get("ssh_config"))
 
-        manifests = [item for item in call({"action": "list"}) if item["app"] in config["apps"]]
+        templates = config.get("setup_templates")
+        setup = (config_path, templates) if config_path and isinstance(templates, dict) and templates else None
+        manifests = [item for item in call({"action": "list"})
+                     if item["app"] in config["apps"] or (setup and item["app"] == apps_mac_setup.SETUP)]
         if not manifests:
             return
         origin, token = approval_settings(config)
@@ -265,7 +277,7 @@ def tick(config, mailbox_transport=None):
         trial.require_source_approval()
         for manifest in manifests:
             try:
-                decision = receive_one(manifest, config["apps"], state, trial, call)
+                decision = receive_one(manifest, config["apps"], state, trial, call, setup)
             except MailboxSSHError as exc:
                 print(f"Mac 시험 전달함 접속 유형: {exc}", file=sys.stderr)
                 continue
@@ -284,7 +296,7 @@ def main():
     os.umask(0o077)
     if args.mode == "tick":
         try:
-            tick(read_json(args.path))
+            tick(read_json(args.path), config_path=args.path)
         except MailboxSSHError as exc:
             parser.exit(2, f"Mac 시험 전달함 접속 유형: {exc}\n")
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):

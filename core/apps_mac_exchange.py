@@ -217,7 +217,7 @@ def validate_result(result, manifest):
         keys.add("artifact")
         artifact(result)
     statuses = {"passed", "failed", "expired", "consumed", "timeout"}
-    if manifest.get("stage") == "company":
+    if manifest.get("stage") in ("company", "setup"):
         statuses.add("hold")
     if (not isinstance(result, dict) or result.keys() != keys
             or any(result[k] != manifest[k] for k in ("app", "request", "sourceSha256"))
@@ -242,8 +242,18 @@ def verify_remote(mailbox, app, stage, worktree, allow, run_dir, goal=""):
         registry = read_json(projects_file())
         configured = registry[app].get("mac_platform")
         platform = configured if isinstance(configured, str) and configured in MOBILE_PLATFORMS else None
+        templated = bool(registry[app].get("verification_template"))
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        platform = None
+        platform, templated = None, False
+    if templated:
+        # Apps registered by the company wait for one Mac-use approval that adds them to the Mac config.
+        from core.apps_mac_setup import SetupPending, ensure
+        try:
+            ensure(mailbox, app, platform or "ios", allow)
+        except SetupPending as exc:
+            raise MacTestPending(str(exc)) from None
+        except (OSError, ValueError, KeyError) as exc:
+            raise MacTestPending(f"맥 사용 결재 확인 필요 ({type(exc).__name__})") from exc
     try:
         manifest = publish(Path(mailbox), app, stage, Path(worktree), allow,
                            Path(run_dir) / f"mac-{stage}.json", goal=goal, platform=platform)
