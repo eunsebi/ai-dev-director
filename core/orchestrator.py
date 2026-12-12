@@ -693,7 +693,7 @@ class Orchestrator:
             order = self._load_json(run_id, "order.json") or {}
             result = verify_remote(remote["mailbox"], remote["app"], stage, worktree_path,
                                    remote["allow"], self._get_run_dir(run_id), goal=order.get("goal") or "",
-                                   empty_baseline=empty_baseline)
+                                   empty_baseline=empty_baseline, mission=remote.get("mission"))
             result.update(git_status=GitManager.get_status(worktree_path), git_diff=GitManager.get_diff(worktree_path))
             return result
         if empty_baseline:

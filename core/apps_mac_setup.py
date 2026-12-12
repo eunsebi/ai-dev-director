@@ -8,6 +8,7 @@ with the same Discord approval service, and only after approval writes the app's
 import fcntl
 import io
 import json
+import re
 import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -34,6 +35,25 @@ def summary(app, platform):
             f"이 앱의 허용 파일과 시험 명령을 넣고, 이후 시험은 시험마다 따로 승인을 받아요. {WAIT}")
 
 
+MISSION = re.compile(r"MSN-\d{12}-[A-F0-9]{8}")
+HOURS = 24
+
+
+def scope_policy(app, platform, source, mission):
+    if not MISSION.fullmatch(mission):
+        raise ValueError("invalid Mac mission")
+    return digest(json.dumps([app, platform, check_source(source), mission],
+                             ensure_ascii=False, separators=(",", ":")).encode())
+
+
+def scoped_summary(app, platform, source, mission):
+    policy = scope_policy(app, platform, source, mission)
+    return (f"{app} · 이 앱의 맥 작업 전체 승인. {mission}의 설정·격리 빌드·시험과 허용 소스에만 적용. "
+            f"원본 적용·배포·제출·업로드 금지. 요청 후 최대 {HOURS}시간, 미션 종료나 취소 시 만료. "
+            f"플랫폼 {platform} · 범위 {policy}")
+
+
+
 def check_source(source):
     if (not isinstance(source, list) or not 0 < len(source) <= 50 or any(
             not isinstance(item, str) or not 0 < len(item) <= 100 or item in ("*", "**")
@@ -56,16 +76,16 @@ class SetupPending(Exception):
     pass
 
 
-def ensure(mailbox, app, platform, source, now=None):
+def ensure(mailbox, app, platform, source, now=None, *, mission=None):
     """Return once the Mac applied this app's setup; otherwise publish or wait with a visible reason."""
     now = now or datetime.now(timezone.utc)
     mailbox = Path(mailbox)
     data = payload(app, platform, source)
     sha = digest(data)
-    text = summary(app, platform)
+    text = scoped_summary(app, platform, source, mission) if mission else summary(app, platform)
     folder = mailbox / ".apps-mac-setup"
     folder.mkdir(mode=0o700, exist_ok=True)
-    state = folder / f"{app}.json"
+    state = folder / (f"{app}-{mission}.json" if mission else f"{app}.json")
     with (folder / f"{app}.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         manifest = read_json(state) if state.exists() else None
@@ -87,6 +107,9 @@ def ensure(mailbox, app, platform, source, now=None):
                 atomic_write(directory / "superseded", b"")
         manifest = {"app": SETUP, "request": str(uuid4()), "stage": STAGE, "sourceSha256": sha,
                     "changeSummary": text, "expiresAt": (now + timedelta(hours=24)).isoformat()}
+        if mission:
+            manifest.update(mission=mission, target=app, platform=platform,
+                            policy=scope_policy(app, platform, source, mission))
         directory = mailbox / manifest["request"]
         directory.mkdir(mode=0o700)
         atomic_write(directory / "source.zip", data)
@@ -99,6 +122,16 @@ def target(manifest, templates):
     """Validate a setup request on the Mac before asking for approval. Returns (app, platform)."""
     text = manifest.get("changeSummary")
     app = text.split(" · ", 1)[0] if isinstance(text, str) else ""
+    if manifest.get("mission"):
+        platform = manifest.get("platform")
+        mission, policy = manifest["mission"], manifest.get("policy")
+        if (platform in templates and manifest.get("target") == app and APP.fullmatch(app)
+                and MISSION.fullmatch(mission) and isinstance(policy, str) and re.fullmatch(r"[a-f0-9]{64}", policy)
+                and text == (f"{app} · 이 앱의 맥 작업 전체 승인. {mission}의 설정·격리 빌드·시험과 허용 소스에만 적용. "
+                             f"원본 적용·배포·제출·업로드 금지. 요청 후 최대 {HOURS}시간, 미션 종료나 취소 시 만료. "
+                             f"플랫폼 {platform} · 범위 {policy}")):
+            return app, platform
+        raise ValueError("wrong Mac mission approval description")
     for platform in MAC_APPS:
         if platform in templates and APP.fullmatch(app) and app != SETUP and text == summary(app, platform):
             return app, platform

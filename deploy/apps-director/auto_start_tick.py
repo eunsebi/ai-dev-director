@@ -183,6 +183,49 @@ def project_ready(state, approval):
             and path.is_dir() and not path.is_symlink() and auto_start.verification_ready(entry, mac=True))
 
 
+def scoped_resume(state):
+    """Discover one blocked Apps mission with a completed, scope-bound Mac request."""
+    if state is None:
+        return None
+    for path in sorted((state / "data/missions").glob("MSN-*.json")):
+        try:
+            mission = json.loads(path.read_bytes())
+            reason = mission.get("blocked_reason") or ""
+            match = re.search(r"([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})", reason)
+            source = mission.get("source", "")
+            if (mission.get("status") != "BLOCKED" or not mission.get("apps_mac_wait")
+                    or not isinstance(source, str) or not source.startswith("apps:") or not match or mission.get("mission_id") != path.stem):
+                continue
+            request = match[1]
+            folder = state / "mac-mailbox" / request
+            item = json.loads((folder / "request.json").read_bytes())
+            result = json.loads((folder / "result.json").read_bytes())
+            if (item.get("request") == result.get("request") == request
+                    and result.get("sourceSha256") == item.get("sourceSha256")
+                    and result.get("status") in ("passed", "failed", "timeout")
+                    and (((item.get("scope") or {}).get("mission") == path.stem and item.get("app") == source[5:])
+                         or (item.get("stage") == "setup" and item.get("mission") == path.stem
+                             and item.get("target") == source[5:] and result["status"] == "passed"))):
+                return path.stem, request
+        except (OSError, ValueError, TypeError):
+            continue
+    return None
+
+
+def resume_scoped(command, control, mission, request):
+    used = control / "resumed-mac"
+    if not enough_memory() or not auto_start.claim(used, request, {"mission": mission, "at": time.time()}):
+        return 0
+    code = subprocess.run([*command, "resume", mission, "--automatic"], stdin=subprocess.DEVNULL,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+    if code == HELD:
+        (used / (request + ".json")).unlink()
+        return 0
+    with (control / "runs.log").open("a", encoding="utf-8") as log:
+        log.write(f"{time.strftime('%FT%T%z')} Mac resume {mission} {request} exit={code}\n")
+    return code
+
+
 def tick(private_compose, control, env_file, delegate=False, state=None):
     if paused(control):
         return 0
@@ -204,7 +247,10 @@ def tick(private_compose, control, env_file, delegate=False, state=None):
                                      raw["work"].get("development"), pins, activated_at)
              if not (control / "attempted" / (row["id"] + ".json")).exists()
              and (state is None or project_ready(state, row))]
-    if not ready or work.get("state") != "working" or work.get("pending") is not False:
+    resume = scoped_resume(state)
+    if resume and (control / "resumed-mac" / (resume[1] + ".json")).exists():
+        resume = None
+    if not (ready or resume) or work.get("state") != "working" or work.get("pending") is not False:
         return 0
     with (control / "auto-start-run.lock").open("a") as lock:
         try:
@@ -218,7 +264,10 @@ def tick(private_compose, control, env_file, delegate=False, state=None):
                      quota_tick.HERE / "compose.company.yaml", private_compose]
             command = [*quota_tick.DOCKER, "compose", "--env-file", str(env_file),
                        *[part for path in files for part in ("-f", str(path))],
-                       "run", "--rm", "-T", "--interactive", "--name", JOB, "director", "auto-start"]
+                       "run", "--rm", "-T", "--interactive", "--name", JOB, "director"]
+            if resume:
+                return resume_scoped(command, control, *resume)
+            command.append("auto-start")
             approval = min(ready, key=lambda row: row["id"])
             return start(command, control, work, approval)
     # Release the probe lock before the transient worker attempts to acquire it.

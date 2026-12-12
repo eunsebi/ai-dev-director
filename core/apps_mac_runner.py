@@ -57,7 +57,7 @@ class TrialRunner:
         if self.post("request", {"sourceApproval": True}).get("sourceApproval") != 1:
             raise ValueError("approval service cannot display and bind a source bundle")
 
-    def claim(self, app, request_id, expires, check_idle, execute, record=None, *, source_sha=None):
+    def claim(self, app, request_id, expires, check_idle, execute, record=None, *, source_sha=None, scope=None):
         # The server owns expiry: an explicit hold survives the original deadline.
         with closing(sqlite3.connect(self.database)) as db:
             if db.execute("SELECT 1 FROM consumed WHERE request=?", (str(request_id),)).fetchone():
@@ -68,6 +68,8 @@ class TrialRunner:
         payload = {"app": app, "request": str(request_id), "idle": idle if source_sha is None else False}
         if source_sha is not None:
             payload["sourceSha256"] = source_sha
+        if scope:
+            payload["missionScope"] = scope
         reply = self.post("claim", payload)
         decision = reply.get("decision")
         if decision != "run":
@@ -75,7 +77,7 @@ class TrialRunner:
         if reply.get("request") != str(request_id):
             return "invalid"
         if source_sha is not None and (reply.get("sourceSha256") != source_sha
-                                       or reply.get("authorization") != "discord"):
+                                       or reply.get("authorization") != ("mission" if scope else "discord")):
             return "invalid"
         try:
             valid_until = datetime.fromisoformat(reply["expiresAt"].replace("Z", "+00:00"))
@@ -91,16 +93,16 @@ class TrialRunner:
             return "consumed"
         if record:
             authorization = reply.get("authorization")
-            if authorization not in ("discord", "idle"):
+            if authorization not in ("discord", "idle", "mission"):
                 authorization = "unspecified"
             approved = None
-            if authorization == "discord" and isinstance(reply.get("approvedAt"), str):
+            if authorization in ("discord", "mission") and isinstance(reply.get("approvedAt"), str):
                 try:
                     stamp = datetime.fromisoformat(reply["approvedAt"].replace("Z", "+00:00"))
                     if stamp.tzinfo is not None:
                         approved = stamp.astimezone(timezone.utc).isoformat()
                 except ValueError:
                     pass
-            record({"request": str(request_id), "authorization": authorization, "approved_at": approved})
+            record({"request": str(request_id), "authorization": authorization, "approved_at": approved, **({"expires_at": valid_until} if scope else {})})
         execute()
         return "run"

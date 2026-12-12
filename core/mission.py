@@ -205,6 +205,8 @@ class MissionRunner:
             orch.config.update(apps_mission=True, manual_roles=True, apps_verification_command=command)
             if sys.platform == "linux":
                 orch.config["apps_mac_transfer"] = apps_flow.mac_transfer(app)
+                if orch.config["apps_mac_transfer"]:
+                    orch.config["apps_mac_transfer"]["mission"] = mission["mission_id"]
         knobs = autopilot.profile_overrides(orch.config, mission.get("profile"))
         if knobs:                                              # the profile's budgets apply to every run of this mission
             orch.config.setdefault("autonomy", {}).update({k: v for k, v in knobs.items() if k != "max_steps"})

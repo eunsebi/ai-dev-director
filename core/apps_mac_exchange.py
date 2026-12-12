@@ -165,13 +165,13 @@ def write_json(path, data):
     atomic_write(path, json.dumps(data, ensure_ascii=False).encode())
 
 
-def publish(mailbox, app, stage, root, allow, manifest_path, goal="", platform=None):
+def publish(mailbox, app, stage, root, allow, manifest_path, goal="", platform=None, *, scope=None):
     if not APP.fullmatch(app) or stage not in ("baseline", "changed"):
         raise ValueError("invalid Mac verification scope")
     data = bundle(root, allow)
     sha = digest(data)
     old = read_json(manifest_path) if manifest_path.exists() else None
-    if old and (old["sourceSha256"], old.get("platform")) == (sha, platform):
+    if old and (old["sourceSha256"], old.get("platform"), old.get("scope")) == (sha, platform, scope):
         directory = mailbox / request_id(old["request"])
         if not (directory / "request.json").exists():
             write_json(directory / "request.json", old)
@@ -200,6 +200,8 @@ def publish(mailbox, app, stage, root, allow, manifest_path, goal="", platform=N
                 "expiresAt": (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat()}
     if platform in MOBILE_PLATFORMS:
         manifest["platform"] = platform
+    if scope:
+        manifest["scope"] = scope
     scan(manifest["changeSummary"].encode())
     directory = mailbox / manifest["request"]
     directory.mkdir(mode=0o700)
@@ -235,7 +237,7 @@ def validate_result(result, manifest):
     return result
 
 
-def verify_remote(mailbox, app, stage, worktree, allow, run_dir, goal="", *, empty_baseline=False):
+def verify_remote(mailbox, app, stage, worktree, allow, run_dir, goal="", *, empty_baseline=False, mission=None):
     from core.discord_intake import projects_file
 
     try:
@@ -245,11 +247,24 @@ def verify_remote(mailbox, app, stage, worktree, allow, run_dir, goal="", *, emp
         templated = bool(registry[app].get("verification_template"))
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         platform, templated = None, False
+    scope = None
     if templated:
-        # Apps registered by the company wait for one Mac-use approval that adds them to the Mac config.
-        from core.apps_mac_setup import SetupPending, ensure
+        from core.apps_mac_setup import SetupPending, ensure, scope_policy
         try:
-            ensure(mailbox, app, platform or "ios", allow)
+            platform = platform or "ios"
+            if mission:
+                policy = scope_policy(app, platform, allow, mission)
+                migrated = Path(mailbox) / ".apps-mac-setup" / f"{app}-{mission}.migration.json"
+                if migrated.is_file():
+                    scope = read_json(migrated)
+                    if (scope.get("mission"), scope.get("policy"), scope.get("platform")) != (mission, policy, platform):
+                        raise ValueError("wrong migrated Mac scope")
+                else:
+                    grant = ensure(mailbox, app, platform, allow, mission=mission)
+                    scope = {"approval": grant["request"], "approvalSha": grant["sourceSha256"],
+                             "mission": mission, "policy": policy, "platform": platform}
+            else:
+                ensure(mailbox, app, platform, allow)
         except SetupPending as exc:
             raise MacTestPending(str(exc)) from None
         except (OSError, ValueError, KeyError) as exc:
@@ -260,10 +275,10 @@ def verify_remote(mailbox, app, stage, worktree, allow, run_dir, goal="", *, emp
         return empty_baseline_result()
     try:
         manifest = publish(Path(mailbox), app, stage, Path(worktree), allow,
-                           Path(run_dir) / f"mac-{stage}.json", goal=goal, platform=platform)
+                           Path(run_dir) / f"mac-{stage}.json", goal=goal, platform=platform, scope=scope)
         path = Path(mailbox) / manifest["request"] / "result.json"
         if not path.exists():
-            raise MacTestPending(f"맥 시험 Discord 승인·결과 대기 ({stage}, {manifest['request']})")
+            raise MacTestPending(f"맥 시험 {'결과 대기' if scope else 'Discord 승인·결과 대기'} ({stage}, {manifest['request']})")
         result = validate_result(read_json(path), manifest)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         raise MacTestPending(f"맥 시험 전달 확인 필요 ({type(exc).__name__})") from exc
