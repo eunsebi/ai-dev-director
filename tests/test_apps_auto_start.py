@@ -448,3 +448,25 @@ def test_delegation_uses_one_transient_unit_without_approval_payload(tmp_path, m
     assert "--collect" in command and "--no-block" in command
     assert f"--unit={tick.JOB}-worker" in command
     assert command[-4:] == [*map(str, paths), "--launch-only"]
+
+
+
+def test_scoped_mac_resume_requires_matching_mission_and_result(tmp_path):
+    mission = "MSN-261212111230-927ADEAE"
+    request = "dc284078-1274-4b53-bd15-55562a64603e"
+    missions = tmp_path / "data/missions"
+    missions.mkdir(parents=True)
+    record = missions / (mission + ".json")
+    record.write_text(json.dumps({"mission_id": mission, "status": "BLOCKED", "apps_mac_wait": True,
+                                  "source": "apps:sample", "blocked_reason": f"Mac wait ({request})"}))
+    folder = tmp_path / "mac-mailbox" / request
+    folder.mkdir(parents=True)
+    item = {"request": request, "app": "sample", "sourceSha256": "a" * 64}
+    (folder / "request.json").write_text(json.dumps(item))
+    (folder / "result.json").write_text(json.dumps({**item, "status": "passed"}))
+    assert tick.scoped_resume(tmp_path) is None
+    item["scope"] = {"mission": mission}
+    (folder / "request.json").write_text(json.dumps(item))
+    assert tick.scoped_resume(tmp_path) == (mission, request)
+    (folder / "result.json").write_text(json.dumps({**item, "status": "passed", "sourceSha256": "b" * 64}))
+    assert tick.scoped_resume(tmp_path) is None

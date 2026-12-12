@@ -72,6 +72,7 @@ def main():
     run.add_argument("goal")
     resume = commands.add_parser("resume")
     resume.add_argument("mission_id")
+    resume.add_argument("--automatic", action="store_true")
     intake = commands.add_parser("start-intake")
     intake.add_argument("request_id")
     commands.add_parser("auto-start", help="evidence on standard input from auto_start_tick.py")
@@ -102,7 +103,7 @@ def main():
     else:
         reason = quota_hold(snapshot, time.time())
     if reason:
-        parser.exit(HELD if args.command == "auto-start" else 1, "USAGE_LIMIT_GUARD: " + reason + "\n")
+        parser.exit(HELD if args.command == "auto-start" or getattr(args, "automatic", False) else 1, "USAGE_LIMIT_GUARD: " + reason + "\n")
     if args.command == "limits":
         print(json.dumps(snapshot, ensure_ascii=False))
         return 0
@@ -116,7 +117,7 @@ def main():
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            parser.exit(HELD if args.command == "auto-start" else 1, "NAS Apps Director 실행 중\n")
+            parser.exit(HELD if args.command == "auto-start" or getattr(args, "automatic", False) else 1, "NAS Apps Director 실행 중\n")
         if args.command == "start-intake":
             try:
                 result = start_intake(args.request_id, MissionStore(), start_goal_mission)

@@ -50,6 +50,22 @@ def ssh_failure_type(stderr):
     return next((kind for phrase, kind in reasons if phrase in message), "ssh-exit-unknown")
 
 
+def live_mission(root, manifest):
+    scope = manifest.get("scope")
+    mission_id = scope.get("mission") if scope else manifest.get("mission")
+    if mission_id is None:
+        return True
+    if not isinstance(mission_id, str) or not apps_mac_setup.MISSION.fullmatch(mission_id):
+        return False
+    app = manifest.get("target") if manifest.get("stage") == "setup" else manifest.get("app")
+    try:
+        mission = read_json(root.parent / "data" / "missions" / f"{mission_id}.json")
+        return (mission.get("mission_id") == mission_id and mission.get("source") == f"apps:{app}"
+                and mission.get("status") in ("RUNNING", "BLOCKED") and not mission.get("stop_requested"))
+    except (OSError, ValueError):
+        return False
+
+
 def mailbox_call(root, message):
     action = message["action"]
     if action == "list":
@@ -57,7 +73,9 @@ def mailbox_call(root, message):
         for path in sorted(root.glob("*/request.json")):
             directory = path.parent
             if not ((directory / "result.json").exists() or (directory / "superseded").exists()):
-                manifests.append(read_json(path))
+                manifest = read_json(path)
+                if live_mission(root, manifest):
+                    manifests.append(manifest)
         return manifests
     directory = root / request_id(message["request"])
     if (directory / "superseded").exists():
@@ -66,6 +84,8 @@ def mailbox_call(root, message):
     if message.get("sourceSha256") != manifest["sourceSha256"]:
         raise ValueError("unexpected request hash")
     if action == "fetch":
+        if not live_mission(root, manifest):
+            raise ValueError("Mac mission has ended")
         return base64.b64encode((directory / "source.zip").read_bytes()).decode("ascii")
     if action == "result":
         result = validate_result(message["result"], manifest)
@@ -197,10 +217,16 @@ def receive_one(manifest, apps, state, trial, call, setup=None):
     if company and summary != company_summary(app, summary.split(" · ", 1)[0]):
         raise ValueError("wrong company Mac approval description")
     target = apps_mac_setup.target(manifest, setup[1]) if is_setup else None
+    scope = manifest.get("scope")
+    if scope:
+        if (company or is_setup or manifest.get("stage") not in ("baseline", "changed")
+                or scope["platform"] != manifest.get("platform")
+                or apps_mac_setup.scope_policy(app, scope["platform"], apps[app]["source"], scope["mission"]) != scope["policy"]):
+            raise ValueError("wrong Mac mission source scope")
     approval = {}
     evidence = {"app": app, **identity, "approvedAt": None, "passed": 0, "failed": 0}
     registered = (
-        {"decision": "expired" if datetime.now(timezone.utc) >= expires else "wait"} if company else
+        {"decision": "expired" if datetime.now(timezone.utc) >= expires else "wait"} if company or scope else
         trial.request(app, rid, expires, source={"sourceSha256": sha, "changeSummary": summary})
     )
 
@@ -215,17 +241,27 @@ def receive_one(manifest, apps, state, trial, call, setup=None):
                          [apps_mac_setup.PAYLOAD] if is_setup else apps[app]["source"])
                 extract(base64.b64decode(encoded, validate=True), sha, folder, allow)
                 if is_setup:
+                    if manifest.get("mission"):
+                        body = read_json(folder / apps_mac_setup.PAYLOAD)
+                        if apps_mac_setup.scope_policy(*target, body["source"], manifest["mission"]) != manifest["policy"]:
+                            raise ValueError("setup source scope does not match approval")
                     apps_mac_setup.apply(setup[0], folder, *target, setup[1])
                     evidence.update(status="passed", passed=1, failed=0)
                 else:
-                    evidence.update(execute_company(app, apps[app], folder) if company else execute(apps[app], folder))
+                    settings = apps[app]
+                    if scope:
+                        remaining = int((approval["expires_at"] - datetime.now(timezone.utc)).total_seconds())
+                        if remaining <= 0:
+                            raise ValueError("Mac mission approval expired")
+                        settings = {**settings, "timeout": min(remaining, settings.get("timeout", 600))}
+                    evidence.update(execute_company(app, settings, folder) if company else execute(settings, folder))
         except (OSError, ValueError, KeyError, zipfile.BadZipFile):
             print("Mac 시험 소스 또는 실행 확인 실패", file=sys.stderr)
         finally:
             write_json(result_path, evidence)
 
     decision = "expired" if registered.get("decision") == "expired" else trial.claim(
-        app, rid, expires, lambda: False, run, record=approval.update, source_sha=sha,
+        app, rid, expires, lambda: False, run, record=approval.update, source_sha=sha, **({"scope": scope} if scope else {}),
     )
     if decision in ("expired", "consumed") or ((company or is_setup) and decision == "hold"):
         evidence["status"] = decision
