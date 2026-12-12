@@ -9,6 +9,7 @@ import plistlib
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -87,6 +88,16 @@ def mailbox_call(root, message):
         if not live_mission(root, manifest):
             raise ValueError("Mac mission has ended")
         return base64.b64encode((directory / "source.zip").read_bytes()).decode("ascii")
+    if action == "activity":
+        from core.apps_mac_activity import clean
+        row = clean(message["activity"], manifest)
+        with (directory / "activity.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            path = directory / "activity.json"
+            old = read_json(path) if path.exists() else {}
+            if not old or (old["status"] != "finished" and row["updated_at"] >= old["updated_at"]):
+                write_json(path, row)
+        return {"stored": True}
     if action == "result":
         result = validate_result(message["result"], manifest)
         # Lock through the conditional write so a retried upload never replaces evidence.
@@ -109,7 +120,7 @@ def ssh_call(host, message, config_path=None):
         result = subprocess.run(
             [*cli, "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oConnectTimeout=5", "--",
              host, MAILBOX_COMMAND],
-            input=json.dumps(message).encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=35,
+            input=json.dumps(message).encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=2 if message.get("action") == "activity" else 35,
             check=False,
         )
     except subprocess.TimeoutExpired:
@@ -127,7 +138,7 @@ def ssh_call(host, message, config_path=None):
         raise MailboxSSHError("mailbox-response-format") from None
 
 
-def execute(app, folder):
+def execute(app, folder, activity=None):
     from core.process_runner import ProcessTreeRunner
     from core.verifier import Verifier
 
@@ -152,7 +163,17 @@ def execute(app, folder):
             stream.write(source.read_bytes())
         command = [*command, str(script)]
     timeout = min(900, max(1, int(app.get("timeout", 600))))
-    result = ProcessTreeRunner.run(argv=command, cwd=str(folder), env=env, timeout=timeout, no_output_timeout=timeout)
+    if activity:
+        from core.apps_mac_activity import PROGRAMS
+        name = Path(command[0]).name
+        activity.program = name if name in PROGRAMS else "빌드 도구"
+        activity.started = time.time()
+    result = ProcessTreeRunner.run(argv=command, cwd=str(folder), env=env, timeout=timeout, no_output_timeout=timeout,
+                                   **({"on_heartbeat": activity.heartbeat, "heartbeat_interval": 5} if activity else {}))
+    if activity:
+        if activity.pid == os.getpid():
+            activity.pid = result.pid
+        activity.finish(result.exit_code)
     counts = Verifier._parse_test_counts(result.stdout + "\n" + result.stderr)
     if not counts["total"] and app.get("trusted_pass_line") in result.stdout.splitlines():
         counts["passed"] = 1
@@ -231,6 +252,10 @@ def receive_one(manifest, apps, state, trial, call, setup=None):
     )
 
     def run():
+        from core.apps_mac_activity import Activity
+        activity = Activity(manifest, state, call) if not company else None
+        if activity and is_setup:
+            activity.record()
         evidence["approvedAt"] = approval["approved_at"]
         evidence["status"] = "failed"
         try:
@@ -254,10 +279,12 @@ def receive_one(manifest, apps, state, trial, call, setup=None):
                         if remaining <= 0:
                             raise ValueError("Mac mission approval expired")
                         settings = {**settings, "timeout": min(remaining, settings.get("timeout", 600))}
-                    evidence.update(execute_company(app, settings, folder) if company else execute(settings, folder))
+                    evidence.update(execute_company(app, settings, folder) if company else execute(settings, folder, activity))
         except (OSError, ValueError, KeyError, zipfile.BadZipFile):
             print("Mac 시험 소스 또는 실행 확인 실패", file=sys.stderr)
         finally:
+            if activity and (activity.pending is None or activity.pending["status"] != "finished"):
+                activity.finish(int(evidence["status"] != "passed") if is_setup else None)
             write_json(result_path, evidence)
 
     decision = "expired" if registered.get("decision") == "expired" else trial.claim(

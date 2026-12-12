@@ -62,10 +62,14 @@ def test_remote_waits_reuses_request_and_only_runs_approved_source(tmp_path, mon
         return {**manifest, "decision": decision, "authorization": "discord",
                 "approvedAt": "2026-12-04T04:00:00+09:00"}
 
-    def execute(app, cwd):
+    def execute(app, cwd, activity=None):
         runs.append(cwd)
         assert sorted(p.name for p in cwd.iterdir()) == ["main.py"]
         assert (cwd / "main.py").read_text() == "print('changed source')\n"
+        assert activity is not None
+        activity.program = "swift-test"
+        activity.record()
+        activity.finish(0)
         return {"status": "passed", "passed": 1, "failed": 0}
 
     monkeypatch.setattr(trial, "post", post)
@@ -75,6 +79,13 @@ def test_remote_waits_reuses_request_and_only_runs_approved_source(tmp_path, mon
     for decision in ("hold", "wait", "run", "uploaded"):
         assert mac_test.receive_one(manifest, apps, state, trial, call) == decision
     assert len(runs) == 1
+    recorded = read_json(mailbox / manifest["request"] / "activity.json")
+    assert recorded["status"] == "finished"
+    assert recorded["exit_code"] == 0
+    assert recorded["program"] == "swift-test"
+    assert recorded["pid"] > 0 and recorded["receiver_pid"] > 0
+    assert "command_summary" not in recorded
+    assert "인자·경로 가림" in read_json(state / (manifest["request"] + ".activity.json"))["command_summary"]
     assert call({"action": "list"}) == []
     assert verify()["test_counts"] == {"passed": 1, "failed": 0, "total": 1}
     assert verify()["mac_trial"]["approvedAt"] is not None
