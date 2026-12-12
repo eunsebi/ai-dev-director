@@ -1,6 +1,8 @@
 # 변경 기록
 
 ## 미배포
+- TrueNAS 예약은 앱 지시문 자동 시작을 임시 실행 단위에 위임해 컨테이너를 한 번 띄웁니다.
+- 템플릿 앱의 빈 초기 저장소는 맥 사용 결재 후 기준 시험 0건으로 기록합니다. 구현한 소스는 기존 맥 시험 절차를 거칩니다.
 - 회사가 새 Apps 앱을 등록하면 비어 있는 검증 명령과 맥 허용 목록(`mac_source`)을 기본 템플릿(`apps-default-v1`: Director 이미지의 `verify_app.py`로 NAS에서 Python·Node 시험 실행, Swift 패키지·Android Gradle 소스 범위)으로 채웁니다. 운영자가 정한 값과 수동 등록 앱은 바꾸지 않습니다.
 - 템플릿으로 등록한 앱은 `mac_platform`(기본 `ios`)을 채우고, 첫 맥 시험 전에 앱마다 한 번 「맥 사용 결재」(`apps-mac-setup`: 이유와 사용하는 맥 앱 Xcode·Android Studio 표시)를 올립니다. 승인되면 기존 맥 수신기 예약(`local.apps-director.mac-test`)이 맥 설정 `apps`에 허용 파일(`source`)과 맥 쪽 템플릿(`setup_templates`)의 시험 명령을 넣습니다. 승인 전에는 미션이 「맥 사용 결재 대기」로 멈추고, 운영자가 직접 쓴 맥 설정은 바꾸지 않습니다.
 - NAS Apps Director 읽기 전용 웹 콘솔을 관리 화면에서 최대 60분 켜거나 다음 예약에서 닫을 수 있습니다. 기존 2분 예약이 대기열을 처리합니다.
