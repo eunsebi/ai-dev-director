@@ -235,7 +235,7 @@ def validate_result(result, manifest):
     return result
 
 
-def verify_remote(mailbox, app, stage, worktree, allow, run_dir, goal=""):
+def verify_remote(mailbox, app, stage, worktree, allow, run_dir, goal="", *, empty_baseline=False):
     from core.discord_intake import projects_file
 
     try:
@@ -254,6 +254,10 @@ def verify_remote(mailbox, app, stage, worktree, allow, run_dir, goal=""):
             raise MacTestPending(str(exc)) from None
         except (OSError, ValueError, KeyError) as exc:
             raise MacTestPending(f"맥 사용 결재 확인 필요 ({type(exc).__name__})") from exc
+    if templated and stage == "baseline" and empty_baseline:
+        # The Mac setup approval still applies. There is no source to hand off yet.
+        from core.apps_flow import empty_baseline_result
+        return empty_baseline_result()
     try:
         manifest = publish(Path(mailbox), app, stage, Path(worktree), allow,
                            Path(run_dir) / f"mac-{stage}.json", goal=goal, platform=platform)

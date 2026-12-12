@@ -240,3 +240,21 @@ def test_local_development_pass_does_not_assert_platform_or_device_testing(state
     mock_result(state, local=True)
     result = export_development_result(state, MID, app="sample")
     assert result["passed"] and result["evidence"] == []
+
+
+def test_empty_registered_project_can_build_but_cannot_report_a_test_pass(state, monkeypatch):
+    from core.apps_flow import DEFAULT_VERIFICATION
+    from core.orchestrator import Orchestrator
+
+    assert register(state)["ok"]
+    app = state / "projects/sample"
+    orch = Orchestrator.__new__(Orchestrator)
+    orch.config = {"apps_mission": True, "apps_verification_command": DEFAULT_VERIFICATION}
+    fallback = {"passed": False}
+    monkeypatch.setattr(orch, "_verify", lambda *_: fallback)
+    baseline = orch._verification_for_stage("fixture", str(app), "baseline")
+    assert baseline["passed"] and baseline["test_counts"]["passed"] == 0
+    assert baseline["test"]["executed"] is False
+    assert orch._verification_for_stage("fixture", str(app), "changed") is fallback
+    (app / "app.py").write_text("value = 1")
+    assert orch._verification_for_stage("fixture", str(app), "baseline") is fallback

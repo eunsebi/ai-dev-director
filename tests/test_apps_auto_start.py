@@ -5,6 +5,7 @@ import json
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -352,27 +353,29 @@ def test_each_approval_gets_one_run_but_a_hold_is_retried(host):
     assert f"{AID} exit=1" in (host["control"] / "runs.log").read_text()
 
 
-def test_detached_run_returns_at_once_and_keeps_the_run_lock(host, monkeypatch, tmp_path):
-    release, done = tmp_path / "release", tmp_path / "done"
+def test_worker_holds_the_run_lock_until_the_container_exits(host, monkeypatch):
+    started, release = threading.Event(), threading.Event()
 
     def slow(command, **kwargs):
-        deadline = time.time() + 20
-        while not release.exists() and time.time() < deadline:
-            time.sleep(0.05)
-        done.touch()
+        started.set()
+        assert release.wait(5)
         return subprocess.CompletedProcess(command, 0)
 
     host["once"]()
     host["row"] = database()
     monkeypatch.setattr(tick.subprocess, "run", slow)
-    assert tick.tick(Path("/private/compose.yaml"), host["control"], Path("/private/env"), detach=True) == 0
-    assert not done.exists()
-    with (host["control"] / "auto-start-run.lock").open("a") as lock:
-        with pytest.raises(BlockingIOError):
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        release.touch()
-        fcntl.flock(lock, fcntl.LOCK_EX)
-    assert done.exists()
+    worker = threading.Thread(target=host["once"])
+    worker.start()
+    try:
+        assert started.wait(5)
+        with (host["control"] / "auto-start-run.lock").open("a") as lock:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        release.set()
+        worker.join(5)
+    assert not worker.is_alive()
+    assert (host["control"] / "runs.log").is_file()
 
 
 @pytest.mark.skipif(not shutil.which("initdb"), reason="local PostgreSQL unavailable")
@@ -406,3 +409,42 @@ def test_evidence_statement_runs_on_postgres(tmp_path):
     assert raw["decisions"][0] == {"approval": AID, "decision": "confirm", "status": "done",
                                    "body_sha256": None, "requested_at": raw["decisions"][0]["requested_at"]}
     assert type(raw["decisions"][0]["requested_at"]) in (float, int)
+
+
+
+def test_cron_delegates_after_releasing_the_run_lock(host, monkeypatch):
+    host["once"]()
+    host["row"] = database()
+    control = host["control"]
+    called = []
+
+    def delegate(*arguments):
+        with (control / "auto-start-run.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        called.append(arguments)
+        return 0
+
+    monkeypatch.setattr(tick, "schedule", delegate)
+    paths = Path("/private/compose.yaml"), control, Path("/private/env")
+    assert tick.tick(*paths, delegate=True) == 0
+    assert called == [paths]
+    assert not (control / "attempted").exists()
+    assert host["once"]() == 0 and len(host["runs"]) == 1
+
+
+def test_delegation_uses_one_transient_unit_without_approval_payload(tmp_path, monkeypatch):
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        assert kwargs == {"stdin": subprocess.DEVNULL}
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(tick.subprocess, "run", run)
+    paths = [tmp_path / name for name in ("compose.yaml", "control", "env")]
+    assert tick.schedule(*paths) == 0
+    command, = calls
+    assert command[:3] == ["sudo", "-n", "/usr/bin/systemd-run"]
+    assert "--collect" in command and "--no-block" in command
+    assert f"--unit={tick.JOB}-worker" in command
+    assert command[-4:] == [*map(str, paths), "--launch-only"]

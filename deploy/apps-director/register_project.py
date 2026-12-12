@@ -9,6 +9,7 @@ import subprocess
 from pathlib import Path
 from uuid import uuid4
 
+from core.apps_flow import DEFAULT_VERIFICATION
 from core.apps_mac_exchange import APP, atomic_write, read_json, write_json
 
 
@@ -23,7 +24,6 @@ def git(path, *args):
 # Filled in when the company registers a new app and the operator has not set its own values.
 # The command is the Director-owned script in the job image, not a file the builder can edit.
 TEMPLATE = "apps-default-v1"
-DEFAULT_VERIFICATION = ["python3", "/opt/director/deploy/apps-director/verify_app.py"]
 # Narrow Mac handoff patterns for a Swift package or an Android Gradle app. The bundle
 # still drops credential files and the Mac applies its own allowlist.
 DEFAULT_MAC_SOURCE = [

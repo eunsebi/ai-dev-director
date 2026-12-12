@@ -3,8 +3,8 @@
 On by default. CONTROL_DIR/paused stops new launches. Each run remembers what the
 pending Apps approval cards show. When the owner has confirmed one of them and
 the company is waiting for its start, it runs one Director container, which
-checks the queued request against that evidence. The run is detached because
-TrueNAS holds a cron job's next run until the current one ends.
+checks the queued request against that evidence. A transient systemd worker
+keeps the cron process free to handle later console updates.
 """
 
 import argparse
@@ -136,15 +136,15 @@ def work_state(work):
     return dict(clean, active=True)
 
 
-def detached():
-    """True in the background child. The parent returns so cron can finish."""
-    if os.fork():
-        return False
-    os.setsid()
-    null = os.open(os.devnull, os.O_RDWR)
-    for fd in (0, 1, 2):
-        os.dup2(null, fd)
-    return True
+def schedule(private_compose, control, env_file):
+    # TrueNAS sudo traces subprocesses. A fork outliving its traced parent can
+    # lose Docker/Compose before launch. Let systemd own the short-lived worker.
+    command = ["sudo", "-n", "/usr/bin/systemd-run",
+               "--quiet", "--no-block", "--collect", f"--unit={JOB}-worker",
+               f"--uid={os.getuid()}", f"--gid={os.getgid()}",
+               sys.executable, str(Path(__file__).resolve()),
+               str(private_compose), str(control), str(env_file), "--launch-only"]
+    return subprocess.run(command, stdin=subprocess.DEVNULL).returncode
 
 
 def start(command, control, work, approval):
@@ -183,7 +183,7 @@ def project_ready(state, approval):
             and path.is_dir() and not path.is_symlink() and auto_start.verification_ready(entry, mac=True))
 
 
-def tick(private_compose, control, env_file, detach=False, state=None):
+def tick(private_compose, control, env_file, delegate=False, state=None):
     if paused(control):
         return 0
     control.mkdir(mode=0o700, exist_ok=True)
@@ -213,20 +213,16 @@ def tick(private_compose, control, env_file, detach=False, state=None):
             return 0
         if paused(control):
             return 0
-        files = [quota_tick.HERE / "compose.yaml", quota_tick.HERE / "compose.mac.yaml",
-                 quota_tick.HERE / "compose.company.yaml", private_compose]
-        command = [*quota_tick.DOCKER, "compose", "--env-file", str(env_file),
-                   *[part for path in files for part in ("-f", str(path))],
-                   "run", "--rm", "-T", "--interactive", "--name", JOB, "director", "auto-start"]
-        approval = min(ready, key=lambda row: row["id"])
-        if not detach:
+        if not delegate:
+            files = [quota_tick.HERE / "compose.yaml", quota_tick.HERE / "compose.mac.yaml",
+                     quota_tick.HERE / "compose.company.yaml", private_compose]
+            command = [*quota_tick.DOCKER, "compose", "--env-file", str(env_file),
+                       *[part for path in files for part in ("-f", str(path))],
+                       "run", "--rm", "-T", "--interactive", "--name", JOB, "director", "auto-start"]
+            approval = min(ready, key=lambda row: row["id"])
             return start(command, control, work, approval)
-        if not detached():
-            return 0  # the child keeps the run lock until the mission ends
-        try:
-            start(command, control, work, approval)
-        finally:
-            os._exit(0)
+    # Release the probe lock before the transient worker attempts to acquire it.
+    return schedule(private_compose, control, env_file)
 
 
 def main():
@@ -235,30 +231,33 @@ def main():
     parser.add_argument("private_compose", type=Path)
     parser.add_argument("control_dir", type=Path)
     parser.add_argument("env_file", type=Path)
+    parser.add_argument("--launch-only", action="store_true")
     args = parser.parse_args()
     if not all(path.is_absolute() for path in (args.private_compose, args.control_dir, args.env_file)):
         parser.error("use absolute private configuration paths")
     args.control_dir.mkdir(mode=0o700, exist_ok=True)
-    # The pause only affects new automatic launches.
-    try:
-        buttons.tick(args.private_compose, args.control_dir, args.env_file, detach=True)
-        button_failed = False
-    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
-        button_failed = True
-    # Read-only web console: process manual requests and follow Director jobs.
-    state = None
     try:
         values = buttons.env_values(args.env_file)
         state = Path(values["APPS_DIRECTOR_HOME"])
         if not state.is_absolute():
             raise ValueError("APPS_DIRECTOR_HOME must be absolute")
-        console_tick.tick(args.env_file, args.control_dir, state)
-    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
-        print("console tick failed; will retry on the next tick", file=sys.stderr)
+    except (OSError, ValueError, KeyError):
+        parser.exit(1, "auto start environment invalid\n")
+    button_failed = False
+    if not args.launch_only:
+        # The pause only affects new automatic launches.
+        try:
+            buttons.tick(args.private_compose, args.control_dir, args.env_file, detach=True)
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+            button_failed = True
+        try:
+            console_tick.tick(args.env_file, args.control_dir, state)
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+            print("console tick failed; will retry on the next tick", file=sys.stderr)
     try:
-        code = tick(args.private_compose, args.control_dir, args.env_file, detach=True,
-                    state=state) if state and state.is_absolute() else 1
-    except (OSError, ValueError, subprocess.SubprocessError):
+        code = tick(args.private_compose, args.control_dir, args.env_file,
+                    delegate=not args.launch_only, state=state)
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         parser.exit(1, "auto start tick failed\n")
     if button_failed:
         parser.exit(1, "button tick failed\n")
