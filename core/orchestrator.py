@@ -680,23 +680,25 @@ class Orchestrator:
     def _verification_for_stage(self, run_id, worktree_path, stage):
         from core.apps_flow import DEFAULT_VERIFICATION
 
-        if (stage == "baseline" and self.config.get("apps_mission")
-                and self.config.get("apps_verification_command") == DEFAULT_VERIFICATION
-                and {entry.name for entry in Path(worktree_path).iterdir()} == {".git"}
-                and not GitManager.get_status(worktree_path)):
-            # A freshly registered empty repo has no product test to run yet.
-            # Only its baseline is accepted; changed-source verification still requires real tests.
-            return {"passed": True, "summary": "Empty Apps registration baseline (zero tests)",
-                    "test_counts": {"passed": 0, "failed": 0, "total": 0},
-                    "test": {"executed": False, "passed": False, "output": ""}}
+        empty_baseline = (
+            stage == "baseline"
+            and self.config.get("apps_mission")
+            and self.config.get("apps_verification_command") == DEFAULT_VERIFICATION
+            and {entry.name for entry in Path(worktree_path).iterdir()} == {".git"}
+            and not GitManager.get_status(worktree_path)
+        )
         remote = self.config.get("apps_mac_transfer")
         if remote:
             from core.apps_mac_exchange import verify_remote
             order = self._load_json(run_id, "order.json") or {}
             result = verify_remote(remote["mailbox"], remote["app"], stage, worktree_path,
-                                   remote["allow"], self._get_run_dir(run_id), goal=order.get("goal") or "")
+                                   remote["allow"], self._get_run_dir(run_id), goal=order.get("goal") or "",
+                                   empty_baseline=empty_baseline)
             result.update(git_status=GitManager.get_status(worktree_path), git_diff=GitManager.get_diff(worktree_path))
             return result
+        if empty_baseline:
+            from core.apps_flow import empty_baseline_result
+            return empty_baseline_result()
         return self._verify(run_id, worktree_path)
 
     def _verify(self, run_id: str, worktree_path: str) -> Dict[str, Any]:

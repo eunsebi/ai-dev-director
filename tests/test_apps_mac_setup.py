@@ -146,5 +146,25 @@ class MacSetupTest(unittest.TestCase):
             self.assertFalse((self.mailbox / ".apps-mac-setup" / "manual-app.json").exists())
 
 
+    def test_empty_baseline_still_waits_for_setup_and_changed_source_still_runs_mac_test(self):
+        projects = self.path / "projects.json"
+        entry = register.with_template({"name": "new-app", "path": "/projects/new-app"})
+        write_json(projects, {"new-app": entry})
+        args = (self.mailbox, "new-app", "baseline", self.path, entry["mac_source"], self.path)
+        with patch("core.discord_intake.projects_file", return_value=projects):
+            with self.assertRaisesRegex(MacTestPending, "맥 사용 결재 대기"):
+                verify_remote(*args, empty_baseline=True)
+            with patch.object(apps_mac_setup, "ensure"), \
+                    patch("core.apps_mac_exchange.publish", side_effect=ValueError("reached")) as publish:
+                result = verify_remote(*args, empty_baseline=True)
+                self.assertTrue(result["passed"])
+                self.assertFalse(result["test"]["executed"])
+                self.assertEqual(result["test_counts"]["total"], 0)
+                publish.assert_not_called()
+                with self.assertRaisesRegex(MacTestPending, "ValueError"):
+                    verify_remote(self.mailbox, "new-app", "changed", *args[3:])
+                publish.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()
