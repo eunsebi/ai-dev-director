@@ -119,6 +119,16 @@ def parse_claude_usage(stdout: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+def valid_apps_window(provider, window, now):
+    used, reset = window.get("used_percent"), window.get("resets_at")
+    if type(used) not in (int, float) or not 0 <= used <= 100:
+        return False
+    if type(reset) in (int, float):
+        return now < reset < now + 90 * 86400
+    return (provider == "ANTHROPIC" and window.get("label") == "5시간" and used == 0
+            and "resets_at" in window and reset is None and window.get("status") == "allowed")
+
+
 def refresh_claude_usage(executable, timeout=12) -> bool:
     """Cache the zero-cost reading. On any failure the previous entry stays untouched."""
     from core.env_utils import get_sanitized_env

@@ -3,6 +3,7 @@
 import fcntl
 import json
 import os
+import re
 import select
 import sqlite3
 import subprocess
@@ -27,6 +28,21 @@ AGY_TIMEOUT = 10
 SHARED_NAMES = (("ANTHROPIC", "Claude"), ("OPENAI", "Codex"), ("GOOGLE", "Antigravity"))
 
 
+class CodexQuotaError(ValueError):
+    pass
+
+
+def codex_rpc_error(error):
+    message = str(error.get("message", "")).lower() if isinstance(error, dict) else ""
+    if re.search(r"auth|not logged|login|unauthor|token|401|403|sign in|invalid.grant", message):
+        if re.search(r"expired|revoked|already used|invalid.grant", message):
+            return "auth-expired"
+        return "authentication"
+    if re.search(r"timeout|timed out|deadline", message):
+        return "timeout"
+    return "response-format"
+
+
 def codex_account(executable):
     with subprocess.Popen([executable, "app-server", "--listen", "stdio://"], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=get_sanitized_env()) as proc:
@@ -47,14 +63,18 @@ def codex_account(executable):
                     except ValueError:
                         continue
                     if isinstance(message, dict) and message.get("id") == reply_id:
+                        if "error" in message:
+                            raise CodexQuotaError(codex_rpc_error(message["error"]))
+                        if not isinstance(message.get("result"), dict):
+                            raise CodexQuotaError("response-format")
                         return message["result"]
                 if not select.select([proc.stdout], [], [], max(0, until - time.monotonic()))[0]:
-                    break
+                    raise CodexQuotaError("timeout")
                 chunk = os.read(proc.stdout.fileno(), 65536)
                 if not chunk or len(pending) + len(chunk) > 1024 * 1024:
                     break
                 pending += chunk
-            raise ValueError("Codex limits response missing")
+            raise CodexQuotaError("timeout" if time.monotonic() >= until else "response-format")
 
         try:
             send({"method": "initialize", "id": 1,
@@ -86,6 +106,8 @@ def codex_windows(response, now):
             windows.append({"key": key, "label": "5시간" if minutes == 300 else "주간",
                             "used_percent": used, "resets_at": reset})
     rejected = bool(response.get("rateLimitReachedType") or view.get("rateLimitReachedType"))
+    if not rejected and {w["label"] for w in windows} != {"5시간", "주간"}:
+        raise CodexQuotaError("response-format")
     return {"status": "rejected" if rejected else "allowed", "checked_at": now, "windows": windows}
 
 
@@ -224,8 +246,12 @@ def refresh(path, probe_claude=False, work=None):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
             codex = codex_windows(codex_account(CLI / "codex"), time.time())
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            codex = {"error": "Codex 사용량 미확인"}
+        except CodexQuotaError as exc:
+            codex = {"error": "Codex 사용량 미확인", "error_type": str(exc)}
+        except OSError:
+            codex = {"error": "Codex 사용량 미확인", "error_type": "unavailable"}
+        except (ValueError, KeyError, TypeError, AttributeError):
+            codex = {"error": "Codex 사용량 미확인", "error_type": "response-format"}
         limits.refresh_claude_usage(CLI / "claude")
         claude = limits.claude_limits(0)
         now = time.time()

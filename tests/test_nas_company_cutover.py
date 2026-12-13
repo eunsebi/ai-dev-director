@@ -268,3 +268,21 @@ def test_status_reports_a_failed_automatic_start(tmp_path):
     path.write_text(json.dumps(dict(json.loads(path.read_text()), auto_start={"at": 1})))
     reply = gate.dispatch({"action": "status", "key": key}, tmp_path, tmp_path / "s.json")
     assert "자동 시작 실패" in reply["say"] and "시작 대기" not in reply["say"]
+
+def test_idle_claude_window_and_categorized_codex_error(tmp_path):
+    now = time.time()
+    day = {"label": "주간", "used_percent": 30, "resets_at": now + 1800}
+    idle = {"label": "5시간", "used_percent": 0, "resets_at": None, "status": "allowed"}
+    claude = {"status": "allowed", "checked_at": now, "windows": [idle, day]}
+    codex = {"status": "allowed", "checked_at": now,
+             "windows": [{**idle, "resets_at": now + 1800}, day]}
+    snapshot = {"now": now, "providers": {"ANTHROPIC": claude, "OPENAI": codex}}
+    path = tmp_path / "snapshot.json"
+    path.write_text(json.dumps(snapshot))
+    assert load("limits_gate").quota_view(path, now)["providers"]["ANTHROPIC"]["windows"][0]["resets_at"] is None
+    assert quota_hold(snapshot, now) is None
+    idle["used_percent"] = 1
+    assert quota_hold(snapshot, now) == "ANTHROPIC 5시간 미확인"
+    assert limits.codex_rpc_error({"message": "refresh token expired: private fixture"}) == "auth-expired"
+    assert limits.codex_rpc_error({"message": "network timed out"}) == "timeout"
+    assert limits.codex_rpc_error({"message": "unknown fields"}) == "response-format"

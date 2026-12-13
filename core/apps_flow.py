@@ -72,6 +72,8 @@ def hold(config):
 
 
 def quota_hold(snapshot, now):
+    from core.subscription_limits import valid_apps_window
+
     try:
         for name in ("ANTHROPIC", "OPENAI"):
             item = snapshot["providers"][name]
@@ -82,7 +84,7 @@ def quota_hold(snapshot, now):
             for label, cap in (("5시간", 90), ("주간", 85)):
                 w = windows[label]
                 pct = w["used_percent"]
-                if type(pct) not in (float, int) or not 0 <= pct <= 100 or not w["resets_at"] > now:
+                if not valid_apps_window(name, w, now):
                     return name + " " + label + " 미확인"
                 if pct >= cap or w.get("status") == "rejected":
                     return f"{name} {label} {pct}%"

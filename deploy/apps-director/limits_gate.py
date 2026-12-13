@@ -6,7 +6,7 @@ import os
 import time
 from pathlib import Path
 
-from core.subscription_limits import read_apps_snapshot
+from core.subscription_limits import read_apps_snapshot, valid_apps_window
 
 SSH_COMMAND = "apps-limits-v1"
 STATES = ("allowed", "allowed_warning", "rejected")
@@ -33,9 +33,7 @@ def quota_view(path, now):
             if not isinstance(label, str) or label not in WINDOWS:
                 continue
             pct, reset = window.get("used_percent"), window.get("resets_at")
-            if type(pct) not in (float, int) or not 0 <= pct <= 100:
-                continue
-            if type(reset) not in (float, int) or not now < reset < now + 90 * 86400:
+            if not valid_apps_window(name, window, now):
                 continue
             state = window.get("status")
             windows[label] = {"key": WINDOWS[label], "label": label, "used_percent": pct,
