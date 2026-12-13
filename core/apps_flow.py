@@ -1,4 +1,5 @@
 """Apps 개발 미션에서만 적용하는 한도와 맥 시험 승인."""
+from importlib import import_module
 import os
 import re
 import subprocess
@@ -10,6 +11,7 @@ from core import limit_guard, role_settings
 from core.apps_mac_runner import TrialRunner
 
 
+APPS_CAPS = import_module("deploy.apps-director.apps_caps").CAPS
 DEFAULT_VERIFICATION = ["python3", "/opt/director/deploy/apps-director/verify_app.py"]
 
 
@@ -81,7 +83,7 @@ def quota_hold(snapshot, now):
                     or not 0 <= now - item["checked_at"] <= 3600):
                 return name + " 사용량 미확인"
             windows = {w["label"]: w for w in item["windows"]}
-            for label, cap in (("5시간", 90), ("주간", 85)):
+            for label, cap in APPS_CAPS.items():
                 w = windows[label]
                 pct = w["used_percent"]
                 if not valid_apps_window(name, w, now):

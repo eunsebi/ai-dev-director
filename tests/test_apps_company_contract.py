@@ -208,6 +208,12 @@ def mock_result(state, request_id=None, *, status="DONE", review="pass", trial_s
     (missions / f"{MID}.json").write_text(json.dumps(mission))
 
 
+def test_company_receives_the_button_caps(state):
+    import buttons
+    result = company_gate.dispatch({"action":"limits", "key":"snapshot"}, state, limit_snapshot(state))
+    assert result["apps_caps"] == buttons.CAPS == {"5시간":90, "주간":85}
+
+
 def test_matching_result_is_exported_and_visible_on_company_status(state):
     register(state)
     snapshot = limit_snapshot(state)
@@ -239,7 +245,7 @@ def test_failed_or_unbound_evidence_replaces_prior_pass(state, override):
 def test_local_development_pass_does_not_assert_platform_or_device_testing(state):
     mock_result(state, local=True)
     result = export_development_result(state, MID, app="sample")
-    assert result["passed"] and result["evidence"] == []
+    assert not result["passed"] and result["evidence"] == []
 
 
 def test_empty_registered_project_can_build_but_cannot_report_a_test_pass(state, monkeypatch):
@@ -258,3 +264,25 @@ def test_empty_registered_project_can_build_but_cannot_report_a_test_pass(state,
     assert orch._verification_for_stage("fixture", str(app), "changed") is fallback
     (app / "app.py").write_text("value = 1")
     assert orch._verification_for_stage("fixture", str(app), "baseline") is fallback
+
+
+def test_iphone_needs_named_cases_and_review_evidence(state):
+    from core.apps_release import REVIEW, TESTS
+    mock_result(state)
+    run = state / "runs" / RUN
+    path = run / "mac-changed.json"
+    path.write_text(json.dumps(json.loads(path.read_text()) | {"platform":"ios"}))
+    assert not export_development_result(state, MID, app="sample")["passed"]
+    mission = state / "data/missions" / (MID+".json")
+    current = json.loads(mission.read_text())
+    verification = json.loads((run / "verification.json").read_text())
+    verification["test_counts"]["passed"] = len(TESTS)
+    verification["mac_trial"].update(passed=len(TESTS), cases=dict.fromkeys(TESTS, "PASS"))
+    current["steps"][-1]["result"]["mac_trial"] = verification["mac_trial"]
+    mission.write_text(json.dumps(current))
+    (run / "verification.json").write_text(json.dumps(verification))
+    assert not export_development_result(state, MID, app="sample")["passed"]
+    (run / "review.json").write_text(json.dumps(dict(verdict="pass", summary=REVIEW+
+        "\n구성안 대조: 홈·상세·설정 순서 일치\n검토 근거: 저장 후 재실행 설정 유지")))
+    result = export_development_result(state, MID, app="sample")
+    assert result["passed"] and result["device_status"] == "실기기 대기"

@@ -13,8 +13,8 @@ def test_release_evidence(tmp_path):
 화면: 구독|c
 기획 확정: 기획
 목업 SHA256: a b c"""
-    result = dict(final_state="PASS", tests=dict(passed=3, failed=0), worktree_path=str(tmp_path))
-    review = dict(verdict="pass", summary=release.REVIEW)
+    result = dict(final_state="PASS", tests=dict(passed=len(release.TESTS), failed=0), mac_trial={"cases": dict.fromkeys(release.TESTS, "PASS")}, worktree_path=str(tmp_path))
+    review = dict(verdict="pass", summary=release.REVIEW+"\n구성안 대조: 홈 일정 구독 모두 일치\n검토 근거: App.swift 이동 확인")
     assert len(release.missing(goal, result, review)) >= 5
     icon = tmp_path / "Sources/InstallApp/Assets.xcassets/AppIcon.appiconset"
     icon.mkdir(parents=True)
@@ -31,3 +31,18 @@ def test_release_evidence(tmp_path):
     data = plistlib.loads((integrate(tmp_path, "sample") / "project.pbxproj").read_bytes())
     assert "ASSETCATALOG_COMPILER_APPICON_NAME" in str(data)
     assert "InstallWidget.appex" not in str(data)
+
+
+def test_named_xctest_proof(tmp_path, monkeypatch):
+    import importlib
+    from types import SimpleNamespace
+    from core.process_runner import ProcessTreeRunner
+    mac = importlib.import_module("deploy.apps-director.mac_test")
+    lines = ["Test Case '-[ReleaseTests.App " + case + "]' passed (0.01 seconds)." for case in release.TESTS]
+    output = "\n".join(lines + ["Executed 8 tests, with 0 failures (0 unexpected) in 0.1 seconds"])
+    monkeypatch.setattr(ProcessTreeRunner, "run", lambda **kw: SimpleNamespace(
+        exit_code=0, timed_out=False, stdout=output, stderr=""))
+    result = mac.execute({"command":["/usr/bin/xcrun"]}, tmp_path)
+    assert result["cases"] == dict.fromkeys(release.TESTS, "PASS")
+    assert result["status"] == "passed"
+    assert not release.review_ok(dict(verdict="pass", summary=release.REVIEW))

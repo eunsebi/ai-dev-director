@@ -6,6 +6,7 @@ import fcntl
 import json
 import os
 import plistlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -238,7 +239,12 @@ def execute(app, folder, activity=None):
         status = "failed"
     else:
         status = "passed"
-    return {"status": status, "passed": counts["passed"], "failed": counts["failed"]}
+    from core.apps_release import TESTS
+    output = result.stdout + "\n" + result.stderr
+    cases = {name: "PASS" for name in TESTS if re.search(
+        r"^Test Case '[^'\n]*[ .]" + name + r"\]?' passed \(", output, re.M)}
+    return {"status": status, "passed": counts["passed"], "failed": counts["failed"],
+            **({"cases": cases} if cases else {})}
 
 
 def execute_company(kind, settings, folder):

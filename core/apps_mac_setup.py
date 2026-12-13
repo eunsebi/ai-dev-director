@@ -42,14 +42,22 @@ HOURS = 24
 def scope_policy(app, platform, source, mission):
     if not MISSION.fullmatch(mission):
         raise ValueError("invalid Mac mission")
-    return digest(json.dumps([app, platform, check_source(source), mission],
+    return digest(json.dumps([app, platform, check_source(source), "app-v2" if platform == "ios" else mission],
                              ensure_ascii=False, separators=(",", ":")).encode())
 
 
 def scoped_summary(app, platform, source, mission):
     policy = scope_policy(app, platform, source, mission)
-    return (f"{app} · 이 앱의 맥 작업 전체 승인. {mission}의 설정·격리 빌드·시험과 허용 소스에만 적용. "
-            f"원본 적용·배포·제출·업로드 금지. 요청 후 최대 {HOURS}시간, 미션 종료나 취소 시 만료. "
+    return approval_text(app, platform, mission, policy)
+
+
+def approval_text(app, platform, mission, policy):
+    if platform != "ios":
+        return (f"{app} · 이 앱의 맥 작업 전체 승인. {mission}의 설정·격리 빌드·시험과 허용 소스에만 적용. "
+                f"원본 적용·배포·제출·업로드 금지. 요청 후 최대 {HOURS}시간, 미션 종료나 취소 시 만료. "
+                f"플랫폼 {platform} · 범위 {policy}")
+    return (f"{app} · 이 앱 전체 승인. 허용 소스 읽기·맥 설정·격리 빌드·시험·개인 서명 설치본 생성. "
+            f"원본 적용·배포·제출·업로드 금지. 같은 앱의 후속 작업 포함. 범위 변경 시 재승인. "
             f"플랫폼 {platform} · 범위 {policy}")
 
 
@@ -85,7 +93,7 @@ def ensure(mailbox, app, platform, source, now=None, *, mission=None):
     text = scoped_summary(app, platform, source, mission) if mission else summary(app, platform)
     folder = mailbox / ".apps-mac-setup"
     folder.mkdir(mode=0o700, exist_ok=True)
-    state = folder / (f"{app}-{mission}.json" if mission else f"{app}.json")
+    state = folder / (f"{app}-scope.json" if mission and platform == "ios" else f"{app}-{mission}.json" if mission else f"{app}.json")
     with (folder / f"{app}.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         manifest = read_json(state) if state.exists() else None
@@ -127,9 +135,7 @@ def target(manifest, templates):
         mission, policy = manifest["mission"], manifest.get("policy")
         if (platform in templates and manifest.get("target") == app and APP.fullmatch(app)
                 and MISSION.fullmatch(mission) and isinstance(policy, str) and re.fullmatch(r"[a-f0-9]{64}", policy)
-                and text == (f"{app} · 이 앱의 맥 작업 전체 승인. {mission}의 설정·격리 빌드·시험과 허용 소스에만 적용. "
-                             f"원본 적용·배포·제출·업로드 금지. 요청 후 최대 {HOURS}시간, 미션 종료나 취소 시 만료. "
-                             f"플랫폼 {platform} · 범위 {policy}")):
+                and text == approval_text(app, platform, mission, policy)):
             return app, platform
         raise ValueError("wrong Mac mission approval description")
     for platform in MAC_APPS:

@@ -21,7 +21,10 @@ CLI = Path("/opt/cli/node_modules/.bin")
 MIN_PROBE_INTERVAL = 1800
 DAILY_PROBE_LIMIT = 48
 WORK_MAX_AGE = 900
-CAPS = {"5시간": 90, "주간": 85}
+if __package__:
+    from .apps_caps import CAPS
+else:
+    from apps_caps import CAPS
 # Antigravity has its own home, mounted into the quota service only, so Apps builders never see that Google login.
 AGY_HOME = Path("/agy")
 AGY_TIMEOUT = 10

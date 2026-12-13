@@ -40,14 +40,7 @@ def body_fingerprint(text):
 def quota_reason(snapshot, now):
     from core.apps_flow import quota_hold
 
-    reason = quota_hold(snapshot, now)
-    if reason:
-        return reason
-    for provider in ("ANTHROPIC", "OPENAI"):
-        window = {window["label"]: window for window in snapshot["providers"][provider]["windows"]}["5시간"]
-        if window["used_percent"] >= 85:
-            return f"{provider} 5시간 {window['used_percent']}%"
-    return None
+    return quota_hold(snapshot, now)
 
 
 def matches(item, approval):

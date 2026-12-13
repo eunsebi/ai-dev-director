@@ -316,7 +316,7 @@ def test_host_requires_verification_setup_before_selecting_project(tmp_path):
     assert tick.project_ready(tmp_path, card())
 
 
-@pytest.mark.parametrize("short,weekly,allowed", [(84, 84, True), (85, 0, False), (0, 85, False)])
+@pytest.mark.parametrize("short,weekly,allowed", [(84, 84, True), (89, 84, True), (90, 0, False), (0, 85, False)])
 def test_automatic_quota_uses_stricter_intersection(short, weekly, allowed):
     now = time.time()
     provider = {"checked_at": now, "status": "allowed", "windows": [

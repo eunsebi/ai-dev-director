@@ -29,8 +29,11 @@ REQUEST_ID = re.compile(r"REQ-\d{14}-[a-f0-9]{6}")
 MISSION_ID = re.compile(r"MSN-\d{12}-[0-9A-F]{8}")
 APPROVAL_ID = re.compile(r"A-\d{8}-\d{3}")
 ACTION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-# Owner rule for button starts (Director keeps its own caps in nas_limits.CAPS as well).
-CAPS = {"5시간": 85, "주간": 90}
+# Same policy module in host scripts and the Director container.
+if __package__:
+    from .apps_caps import CAPS
+else:
+    from apps_caps import CAPS
 LIMITS_MAX_AGE = 900
 CONFIRM_SECONDS = 90
 SNAPSHOT_EVERY = 240

@@ -168,3 +168,22 @@ class MacSetupTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_app_scope_follows_approved_sources_across_missions(tmp_path):
+    import pytest
+    first, second = "MSN-261214020101-1234ABCD", "MSN-261215020101-1234ABCD"
+    with pytest.raises(apps_mac_setup.SetupPending):
+        apps_mac_setup.ensure(tmp_path, "sample", "ios", SOURCE, mission=first)
+    state = tmp_path / ".apps-mac-setup/sample-scope.json"
+    manifest = read_json(state)
+    assert apps_mac_setup.target(manifest, TEMPLATES) == ("sample", "ios")
+    proof = {k:manifest[k] for k in ("app", "request", "sourceSha256")}
+    proof.update(status="passed", approvedAt=datetime.now(timezone.utc).isoformat(), passed=1, failed=0)
+    write_json(tmp_path / manifest["request"] / "result.json", proof)
+    grant = apps_mac_setup.ensure(tmp_path, "sample", "ios", SOURCE,
+                                  now=datetime.now(timezone.utc)+timedelta(days=2), mission=second)
+    assert grant == manifest
+    with pytest.raises(apps_mac_setup.SetupPending):
+        apps_mac_setup.ensure(tmp_path, "sample", "ios", SOURCE+["Assets/*"], mission=second)
+    assert read_json(state)["policy"] != manifest["policy"]

@@ -222,6 +222,13 @@ def validate_result(result, manifest):
 
         keys.add("artifact")
         artifact(result)
+    if isinstance(result, dict) and "cases" in result:
+        from core.apps_release import TESTS
+        cases = result["cases"]
+        if (not isinstance(cases, dict) or not cases or not set(cases) <= set(TESTS)
+                or any(value != "PASS" for value in cases.values()) or manifest["stage"] not in ("baseline", "changed")):
+            raise ValueError("invalid named Mac test results")
+        keys.add("cases")
     statuses = {"passed", "failed", "expired", "consumed", "timeout"}
     if manifest.get("stage") in ("company", "setup"):
         statuses.add("hold")
@@ -259,7 +266,7 @@ def verify_remote(mailbox, app, stage, worktree, allow, run_dir, goal="", *, emp
             if mission:
                 policy = scope_policy(app, platform, allow, mission)
                 migrated = Path(mailbox) / ".apps-mac-setup" / f"{app}-{mission}.migration.json"
-                if migrated.is_file():
+                if migrated.is_file() and read_json(migrated).get("policy") == policy:
                     scope = read_json(migrated)
                     if (scope.get("mission"), scope.get("policy"), scope.get("platform")) != (mission, policy, platform):
                         raise ValueError("wrong migrated Mac scope")
@@ -350,9 +357,23 @@ def export_development_result(state, mission_id, *, app, intake_id=None):
             if isinstance(platform, str) and platform in MOBILE_PLATFORMS:
                 proof = source_test_evidence(platform, sha, trial)
                 evidence.append(dict(proof, app_key=app, mission_id=mission_id, passed=passed))
-    record = {"schema": 1, "app_key": app, "mission_id": mission_id, "status": mission.get("status"),
+    from core.apps_release import TESTS, review_ok
+    mac = verification.get("mac_trial")
+    cases = mac.get("cases", {}) if isinstance(mac, dict) else {}
+    try:
+        review = read_json(state / "runs" / run_id / "review.json") if verification else {}
+    except (OSError, ValueError):
+        review = {}
+    if platform == "ios" or not evidence:
+        passed = bool(passed and evidence and review_ok(review) and counts["passed"] >= len(TESTS)
+                      and mac["passed"] == counts["passed"] and mac["failed"] == counts["failed"]
+                      and cases == dict.fromkeys(TESTS, "PASS"))
+        for proof in evidence:
+            proof["passed"] = passed
+    record = {"schema": 2, "cases": cases, "review_summary": review.get("summary", "") if passed else "",
+              "device_status": "실기기 대기" if passed else "증빙 확인 필요", "app_key": app, "mission_id": mission_id, "status": mission.get("status"),
               "intake_id": mission.get("request_id"), "independent_review": last.get("review_verdict"),
-              "test_status": "PASS" if test_pass else "FAIL" if test.get("executed") is True else "UNVERIFIED",
+              "test_status": "PASS" if passed else "FAIL" if test.get("executed") is True else "UNVERIFIED",
               "passed": passed, "updated_at": mission.get("updated_at"), "evidence": evidence}
     folder = state / "data/apps-results"
     folder.mkdir(mode=0o700, exist_ok=True)

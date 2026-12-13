@@ -4,12 +4,24 @@ import re
 from pathlib import Path
 
 REVIEW = "ICON_OK SCREENS_OK DATA_OK"
-TESTS = ("testReleaseIcon", "testReleaseScreens", "testReleaseDataScope")
+TESTS = ("testReleaseIcon", "testReleaseScreens", "testReleaseDataScope",
+         "testFirstLaunch", "testAreaChange", "testRelaunch", "testNotification", "testWidget")
 INSTRUCTIONS = ("승인된 iPhone 출시 명세를 대조한다. InstallCore 패키지 제품과 Sources/InstallApp 진입점, "
                 "Sources/InstallApp/Assets.xcassets/AppIcon.appiconset 아래 Contents.json과 1024px PNG, "
                 "승인 화면명과 이동 및 데이터 범위를 검증하는 XCTest " + ", ".join(TESTS) +
                 "를 작성한다. 독립 검토자는 각 구현과 시험을 확인한 경우에만 summary에 " + REVIEW +
-                " 및 근거를 기재한다. 아이콘·화면·출시 범위 미달은 최종 통과 금지.")
+                " 및 ‘구성안 대조: 실제 화면별 결과’와 ‘검토 근거: 파일·시험별 관찰 결과’를 별도 줄에 기재한다. 예시 문구 복사 금지. 아이콘·화면·출시 범위 미달은 최종 통과 금지.")
+
+
+def review_ok(review):
+    if not isinstance(review, dict):
+        return False
+    summary = review.get("summary")
+    return (review.get("verdict") == "pass" and isinstance(summary, str) and REVIEW in summary
+            and not any(review.get(k) for k in ("p0", "p1", "forbidden_deletions"))
+            and all(re.search("^" + label + r": [^\s][^\n]{4,}[^\s]$", summary, re.M)
+                    for label in ("구성안 대조", "검토 근거"))
+            and not any(x in summary for x in ("실제 화면별 결과", "파일·시험별 관찰 결과", "미확인")))
 
 
 def commercial(goal):
@@ -20,11 +32,11 @@ def missing(goal, result, review):
     if not commercial(goal):
         return []
     problems = []
-    if (review.get("verdict") != "pass" or REVIEW not in str(review.get("summary", ""))
-            or review.get("p0") or review.get("p1")):
+    if not review_ok(review):
         problems.append("아이콘·화면·데이터 독립 검토")
     counts = result.get("tests") or {}
-    if result.get("final_state") != "PASS" or counts.get("passed", 0) < 3 or counts.get("failed") != 0:
+    if (result.get("final_state") != "PASS" or type(counts.get("passed")) is not int or counts["passed"] < len(TESTS)
+            or (result.get("mac_trial") or {}).get("cases") != dict.fromkeys(TESTS, "PASS") or counts.get("failed") != 0):
         problems.append("출시 시험")
     if not result.get("worktree_path"):
         return problems + ["격리 결과"]

@@ -105,7 +105,7 @@ def test_started_request_is_not_started_again(nas):
     assert not nas["runs"] and "status = 'failed'" in statuses(nas)[-1]
 
 
-@pytest.mark.parametrize("usage", [{"five": 85}, {"week": 90}, {"age": 3600}])
+@pytest.mark.parametrize("usage", [{"five": 90}, {"week": 85}, {"age": 3600}])
 def test_limits_hold_the_request_queued(nas, usage):
     nas["intake"]()
     nas["usage"](**usage)

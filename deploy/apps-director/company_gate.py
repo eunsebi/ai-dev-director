@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 from core.subscription_limits import read_apps_snapshot
-from core.apps_flow import quota_hold
+from core.apps_flow import APPS_CAPS, quota_hold
 from core.apps_mac_exchange import export_development_result
 
 SSH_COMMAND = "apps-company-v1"
@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[2]
 def dispatch(message, state, snapshot):
     action, key = message.get("action"), message.get("key")
     if action == "limits" and key == "snapshot" and "body" not in message:
-        return read_apps_snapshot(snapshot, 900)
+        return {**read_apps_snapshot(snapshot, 900), "apps_caps": APPS_CAPS}
     if action == "register":
         body = message.get("body")
         if (not isinstance(key, str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,29}", key)
