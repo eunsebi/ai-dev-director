@@ -40,6 +40,16 @@ def with_development_result(result, app, intake_id=None):
             result["development_result"] = export_development_result(ROOT, mission_id, app=app, intake_id=intake_id)
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             result.update(development_result=None, result_reason="development-evidence-unavailable")
+        mailbox = os.environ.get("DIRECTOR_APPS_MAC_MAILBOX")
+        if mailbox:
+            from core.apps_ios_install import status as ios_install_status
+
+            try:
+                install = ios_install_status(ROOT, Path(mailbox), result["development_result"])
+                if install is not None:
+                    result["ios_install_build"] = install
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                result["ios_install_build_reason"] = "install-build-evidence-unavailable"
     return result
 
 

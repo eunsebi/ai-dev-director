@@ -20,6 +20,7 @@ from core.apps_mac_exchange import (
     APP, MAX_MESSAGE, SHA, extract, read_json, request_id, validate_result, write_json,
 )
 from core.apps_mac_runner import TrialRunner
+from core.apps_ios_install import KIND as IOS_INSTALL_BUILD, check_manifest as check_install_manifest
 from core import apps_mac_setup
 from core.company_mac_jobs import ARTIFACT_MAX, CAPTURE, JOBS, RENDER, artifact, summary as company_summary
 
@@ -62,9 +63,24 @@ def live_mission(root, manifest):
     app = manifest.get("target") if manifest.get("stage") == "setup" else manifest.get("app")
     try:
         mission = read_json(root.parent / "data" / "missions" / f"{mission_id}.json")
-        return (mission.get("mission_id") == mission_id and mission.get("source") == f"apps:{app}"
-                and mission.get("status") in ("RUNNING", "BLOCKED") and not mission.get("stop_requested"))
-    except (OSError, ValueError):
+        if (mission.get("mission_id") != mission_id or mission.get("source") != f"apps:{app}"
+                or mission.get("stop_requested")):
+            return False
+        if manifest.get("stage") == IOS_INSTALL_BUILD:
+            check_install_manifest(manifest)
+            step = mission["steps"][-1]
+            final = step["result"]
+            if (mission.get("status") != "DONE" or final["review_verdict"] != "pass"
+                    or final["final_state"] != "PASS"):
+                return False
+            trial_dir = root / manifest["trial_id"]
+            changed = read_json(trial_dir / "request.json")
+            result = validate_result(read_json(trial_dir / "result.json"), changed)
+            return (changed["stage"] == "changed" and changed["scope"] == scope
+                    and changed["sourceSha256"] == manifest["source_sha256"]
+                    and result == final["mac_trial"] and result["status"] == "passed")
+        return mission.get("status") in ("RUNNING", "BLOCKED")
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
         return False
 
 
@@ -246,6 +262,10 @@ def receive_one(manifest, apps, state, trial, call, setup=None):
     is_setup = app == apps_mac_setup.SETUP
     if not APP.fullmatch(app) or not SHA.fullmatch(sha) or (app not in apps and not (is_setup and setup)):
         return "unregistered"
+    if manifest.get("stage") == IOS_INSTALL_BUILD:
+        from core.apps_ios_runner import receive
+
+        return receive(manifest, apps[app], state, trial, call)
     identity = {"request": rid, "sourceSha256": sha}
     result_path = state / (rid + ".json")
     if result_path.exists():

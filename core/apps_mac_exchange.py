@@ -212,6 +212,10 @@ def publish(mailbox, app, stage, root, allow, manifest_path, goal="", platform=N
 
 
 def validate_result(result, manifest):
+    from core.apps_ios_install import KIND, validate as validate_install
+
+    if manifest.get("stage") == KIND:
+        return validate_install(result, manifest)
     keys = {"app", "request", "sourceSha256", "status", "passed", "failed", "approvedAt"}
     if manifest.get("stage") == "company" and isinstance(result, dict) and result.get("status") == "passed":
         from core.company_mac_jobs import artifact

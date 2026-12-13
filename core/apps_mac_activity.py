@@ -8,7 +8,7 @@ from pathlib import Path
 
 PROGRAMS = frozenset(("mac-test", "xcrun", "xcodebuild", "swift", "swift-test", "swift-build",
                       "swift-frontend", "gradle", "gradlew", "java", "빌드 도구"))
-STAGES = frozenset(("setup", "baseline", "changed"))
+STAGES = frozenset(("setup", "baseline", "changed", "ios_install_build"))
 UUID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
 MISSION = re.compile(r"MSN-\d{12}-[A-F0-9]{8}")
 APP = re.compile(r"[a-z][a-z0-9-]{0,29}")

@@ -86,6 +86,17 @@ def dispatch(message, state, snapshot):
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             result["development_result"] = None
             result["result_reason"] = "development-evidence-unavailable"
+        from core.apps_ios_install import OWNER_GUIDE, status as ios_install_status
+
+        try:
+            mailbox = Path(os.environ.get("DIRECTOR_APPS_MAC_MAILBOX", state / "mac-mailbox"))
+            install = ios_install_status(state, mailbox, result["development_result"])
+            if install is not None:
+                result["ios_install_build"] = install
+                if install["status"] == "needs_owner":
+                    result["ios_install_build_owner_guide"] = OWNER_GUIDE
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            result["ios_install_build_reason"] = "install-build-evidence-unavailable"
     return result
 
 

@@ -139,6 +139,28 @@ the operator starts a queued NAS request using
 `docker compose ... run --rm director start-intake REQ_ID`.
 Resume a paused job with its mission ID. The company client can only see status.
 
+### iOS 설치 빌드
+
+독립검토와 변경분 맥 시험을 통과하면 Director가 기존 시험의 소스 묶음과 승인 범위를
+설치 빌드에 연결합니다. 회사의 기존 `status` 조회도 완료 미션의 요청을 처음 한 번
+만들 수 있습니다. 응답의 `ios_install_build`에는 대기 중 `status: pending`과 요청 식별값,
+완료 후에는 결과와 서명된 설치 묶음의 SHA-256 지문이 들어갑니다. 기존 공동 빌드 지문은 변경분
+소스 지문입니다. 설치 묶음 지문은 별도로 대조합니다.
+
+기존 맥 작업 승인 아래에서 단발 수신기가 테스트와 iOS 기기용 빌드를 실행합니다. 수신기 계정의
+Xcode에 Apple 계정으로 로그인하고 필요한 아이폰을 연결·신뢰하고 개발자 모드를 켭니다. 터미널이나
+예약 환경에 `APPS_IOS_DEVELOPMENT_TEAM`으로 무료 팀 식별자를 지정할 수 있습니다.
+해당 값, Apple 계정 및 Xcode 로그는 결과에 포함되지 않습니다. 승인 만료나 서명 설정 부족은
+`needs_owner`로 보고됩니다. 결과 재전송은 같은 요청을 사용합니다.
+
+배출 달력 앱은 검토된 Swift 패키지와 데모 데이터로 앱·위젯 진입점을 만듭니다. 위젯은 데모의
+기본 지역을 표시합니다. 새 Swift 패키지는 `Sources/InstallApp`, `Sources/InstallWidget`에
+검토할 진입점, 그리고 두 타깃에서 불러올 수 있는 `InstallCore` 제품을 마련합니다.
+설치 묶음은 맥 수신기 비공개 상태 폴더의
+`ios-install-builds/<app>/<mission>/<build_fingerprint>/install.zip`에 보관합니다.
+ZIP을 풀어 얻은 `InstallApp.app`은 Xcode의 기기 창에서 설치합니다. 무료 프로파일은 7일마다
+재빌드·재설치가 필요합니다. 설치와 실기기 작동은 사람이 확인합니다.
+
 ### Automatic start after owner approval
 
 On by default once the cron entry is installed. A short NAS cron job runs
