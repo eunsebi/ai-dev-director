@@ -95,7 +95,7 @@ def build(folder, state, manifest, activity, budget):
     if os.environ.get("DEVELOPER_DIR"):
         env["DEVELOPER_DIR"] = os.environ["DEVELOPER_DIR"]
     team = os.environ.get("APPS_IOS_DEVELOPMENT_TEAM")
-    if team and not re.fullmatch(r"[A-Z0-9]{10}", team):
+    if not team or not re.fullmatch(r"[A-Z0-9]{10}", team):
         raise BuildError("signing_unconfigured")
     private_home = folder / ".test-home"
     private_home.mkdir(mode=0o700)

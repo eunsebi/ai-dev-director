@@ -99,3 +99,10 @@ def test_install_pins_reviewed_source_and_uploads_one_result(tmp_path, approved,
     assert read_json(directory / "activity.json")["stage"] == "ios_install_build"
     write_json(mission, dict(read_json(mission), stop_requested=True))
     assert not mac_test.live_mission(mail, manifest)
+
+
+def test_missing_team_never_invokes_signing(monkeypatch, tmp_path):
+    monkeypatch.delenv("APPS_IOS_DEVELOPMENT_TEAM", raising=False)
+    monkeypatch.setattr(apps_ios_runner, "run_tool", lambda *args: pytest.fail("unexpected tool"))
+    with pytest.raises(apps_ios_runner.BuildError, match="signing_unconfigured"):
+        apps_ios_runner.build(tmp_path, tmp_path, {}, None, 30)
