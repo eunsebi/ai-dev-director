@@ -15,7 +15,7 @@ import unicodedata
 
 # Must stay identical to the text the company client appends to a request.
 SUFFIX = "격리 구현과 독립 검토. 맥 시험은 별도 Discord 승인 경유. 원본 적용·배포·제출 금지."
-GATES = {"APPS-PRD": ("A4 기획 승인", "A4 PRD 착수"), "APPS-DEMO": ("A4 중간 시연",)}
+GATES = {"APPS-PRD": ("A4 UI 구성 결재", "A4 PRD 착수"), "APPS-DEMO": ("A4 중간 시연",)}
 APPROVAL_ID = re.compile(r"A-\d{8}-\d{3}")
 SHA = re.compile(r"[0-9a-f]{64}")
 DETAIL_MAX = 2500

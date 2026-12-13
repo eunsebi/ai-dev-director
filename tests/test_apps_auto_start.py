@@ -278,12 +278,12 @@ def test_old_confirmations_are_not_replayed_on_first_unpaused_tick(host):
     assert host["once"]() == 0 and not host["runs"]
 
 
-def test_planning_card_title_and_current_history_are_accepted(host):
-    host["row"]["approvals"] = [card("대기", title="[sample] A4 기획 승인")]
+def test_ui_card_title_and_current_history_are_accepted(host):
+    host["row"]["approvals"] = [card("대기", title="[sample] A4 UI 구성 결재")]
     host["once"]()
     host["row"] = database()
-    host["row"]["work"]["development"][0]["history"] = f"A4 기획 승인: {AID} · 확정"
-    host["row"]["approvals"] = [card(title="[sample] A4 기획 승인")]
+    host["row"]["work"]["development"][0]["history"] = f"A4 UI 구성 결재: {AID} · 확정"
+    host["row"]["approvals"] = [card(title="[sample] A4 UI 구성 결재")]
     assert host["once"]() == 0 and len(host["runs"]) == 1
     assert auto_start.matches({"project": "sample", "request": request_text()}, host["runs"][0][1]["approvals"][0])
 
@@ -504,3 +504,8 @@ def test_tick_resumes_one_due_apps_limit_mission(tmp_path, host, monkeypatch):
         assert not commands
     assert tick.tick(*args, state=tmp_path) == 0
     assert [command[-4:] for command in commands] == [["director", "resume", make(3), "--automatic"]]
+
+def test_plan_alone_cannot_start():
+    item = {"project": "sample", "request": request_text()}
+    assert not auto_start.matches(item, card(title="[sample] A4 기획 승인"))
+    assert not auto_start.matches(item, card(stage="APPS-PLAN"))

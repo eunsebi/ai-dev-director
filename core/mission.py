@@ -306,6 +306,13 @@ class MissionRunner:
         plan = self._plan(orch, mission)
         status = str(plan.get("status", "")).upper()
         if status == "DONE":
+            if app:
+                from core import apps_release
+                if apps_release.commercial(mission["goal"]):
+                    review = orch._load_json(step["run_id"], "review.json") or {}
+                    missing = apps_release.missing(mission["goal"], result, review)
+                    if missing:
+                        return self._finish(mission, "INCOMPLETE", blocked="출시 검증 실패 · " + ", ".join(missing))
             return self._finish(mission, "DONE", summary=plan.get("summary") or plan.get("reason", ""))
         if status == "BLOCKED":
             return self._finish(mission, "BLOCKED", summary=plan.get("summary", ""), blocked=plan.get("reason", ""))
@@ -363,6 +370,10 @@ class MissionRunner:
         if row and row["current_state"] in TERMINAL_STATES:
             return
         if orch.config.get("apps_mission"):
+            from core import apps_release
+            if apps_release.commercial(mission["goal"]):
+                order.acceptance_criteria.append(apps_release.INSTRUCTIONS)
+                order.context = (order.context or "") + "\n" + mission["goal"]
             evidence = {"command": orch.config["apps_verification_command"],
                         "authorization": step.get("mac_authorization")}
             if rid:

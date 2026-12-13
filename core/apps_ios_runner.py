@@ -53,6 +53,8 @@ def signing_failure(result):
 
 def verify_signed(app, widget, app_key, env, activity, deadline, folder):
     for product, bundle_id in ((app, f"app.papercode.{app_key}"), (widget, f"app.papercode.{app_key}.widget")):
+        if product is None:
+            continue
         try:
             info = plistlib.loads((product / "Info.plist").read_bytes())
             if info["CFBundleIdentifier"] != bundle_id or not (product / "embedded.mobileprovision").is_file():
@@ -65,7 +67,7 @@ def verify_signed(app, widget, app_key, env, activity, deadline, folder):
     if verified.exit_code:
         raise BuildError("verification_failed")
     profiles = []
-    for product in (app, widget):
+    for product in filter(None, (app, widget)):
         decoded = run_tool(["/usr/bin/security", "cms", "-D", "-i", str(product / "embedded.mobileprovision")],
                            folder, activity, deadline, env)
         try:
@@ -85,7 +87,7 @@ def verify_signed(app, widget, app_key, env, activity, deadline, folder):
             profiles.append((team, set(profile["ProvisionedDevices"])))
         except (ValueError, KeyError, IndexError, TypeError, plistlib.InvalidFileException):
             raise BuildError("personal_team_required") from None
-    if profiles[0][0] != profiles[1][0] or not profiles[0][1] & profiles[1][1]:
+    if widget and (profiles[0][0] != profiles[1][0] or not profiles[0][1] & profiles[1][1]):
         raise BuildError("personal_team_required")
 
 
@@ -103,6 +105,12 @@ def build(folder, state, manifest, activity, budget):
                       folder, activity, deadline, {**env, "HOME": str(private_home)})
     if tested.exit_code or not re.search(r"Executed [1-9]\d* tests?, with 0 failures", tested.stdout + tested.stderr):
         raise BuildError("tests_failed")
+    assets = folder / "Sources/InstallApp/Assets.xcassets"
+    if assets.is_dir():
+        from core.apps_release import TESTS
+        lines = (tested.stdout + tested.stderr).splitlines()
+        if not all(any(name in line and "passed" in line for line in lines) for name in TESTS):
+            raise BuildError("tests_failed")
     try:
         project = integrate(folder, manifest["app_key"])
     except (OSError, ValueError):
@@ -118,6 +126,10 @@ def build(folder, state, manifest, activity, budget):
         raise BuildError(signing_failure(result))
     app = derived / "Build/Products/Release-iphoneos/InstallApp.app"
     widget = app / "PlugIns/InstallWidget.appex"
+    if assets.is_dir() and not (app / "Assets.car").is_file():
+        raise BuildError("verification_failed")
+    if not any((folder / "Sources/InstallWidget").glob("*.swift")) and not (folder / "InstallEntry/Widget.swift").exists():
+        widget = None
     verify_signed(app, widget, manifest["app_key"], env, activity, deadline, folder)
     target = state / "ios-install-builds" / manifest["app_key"] / manifest["mission_id"] / manifest["build_fingerprint"]
     target.mkdir(mode=0o700, parents=True, exist_ok=True)

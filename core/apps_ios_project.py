@@ -115,7 +115,7 @@ def integrate(folder, app):
         # Entry targets compile reviewed sources and import the package product named InstallCore.
         app_files = sorted((folder / "Sources/InstallApp").glob("*.swift"))
         widget_files = sorted((folder / "Sources/InstallWidget").glob("*.swift"))
-        if not app_files or not widget_files or not (folder / "Package.swift").is_file():
+        if not app_files or not (folder / "Package.swift").is_file():
             raise ValueError("missing reviewed install targets")
         libraries, resources = ["InstallCore"], []
     (staging / "Widget.plist").write_bytes(plistlib.dumps({
@@ -127,27 +127,39 @@ def integrate(folder, app):
     package = project.add("XCLocalSwiftPackageReference", relativePath=".")
     bundle_id = f"app.papercode.{app}"
     resource_refs = [project.file(path.relative_to(folder), root) for path in resources]
+    assets = folder / "Sources/InstallApp/Assets.xcassets"
+    app_resources = list(resource_refs)
+    if assets.is_dir():
+        app_resources.append(project.file(assets.relative_to(folder), root, "folder.assetcatalog"))
     app_target = project.target("InstallApp", bundle_id,
                                 [project.file(path.relative_to(folder), root) for path in app_files],
-                                resource_refs, products, package, libraries)
-    widget_target = project.target("InstallWidget", bundle_id + ".widget",
-                                   [project.file(path.relative_to(folder), root) for path in widget_files],
-                                   resource_refs, products, package, libraries, widget=True)
+                                app_resources, products, package, libraries)
+    targets = [app_target]
+    if assets.is_dir():
+        config = project.objects[app_target]["buildConfigurationList"]
+        for key in project.objects[config]["buildConfigurations"]:
+            project.objects[key]["buildSettings"]["ASSETCATALOG_COMPILER_APPICON_NAME"] = "AppIcon"
+    if widget_files:
+        widget_target = project.target("InstallWidget", bundle_id + ".widget",
+                                       [project.file(path.relative_to(folder), root) for path in widget_files],
+                                       resource_refs, products, package, libraries, widget=True)
+        targets.append(widget_target)
     root_project = project.add(
         "PBXProject", compatibilityVersion="Xcode 14.0", mainGroup=root, productRefGroup=products,
         buildConfigurationList=project.configuration(SDKROOT="iphoneos", IPHONEOS_DEPLOYMENT_TARGET="17.0",
                                                       SWIFT_VERSION="5.0", TARGETED_DEVICE_FAMILY="1"),
-        packageReferences=[package], targets=[app_target, widget_target], developmentRegion="en",
+        packageReferences=[package], targets=targets, developmentRegion="en",
         knownRegions=["en", "Base"], projectDirPath="", projectRoot="",
     )
-    reference = project.add("PBXContainerItemProxy", containerPortal=root_project, proxyType=1,
-                            remoteGlobalIDString=widget_target, remoteInfo="InstallWidget")
-    target = project.objects[app_target]
-    target["dependencies"].append(project.add("PBXTargetDependency", target=widget_target, targetProxy=reference))
-    embed = project.add("PBXBuildFile", fileRef=project.objects[widget_target]["productReference"],
-                        settings={"ATTRIBUTES": ["RemoveHeadersOnCopy"]})
-    target["buildPhases"].append(project.phase("PBXCopyFilesBuildPhase", [embed], name="Embed App Extensions",
-                                              dstPath="", dstSubfolderSpec=13))
+    if widget_files:
+        reference = project.add("PBXContainerItemProxy", containerPortal=root_project, proxyType=1,
+                                remoteGlobalIDString=widget_target, remoteInfo="InstallWidget")
+        target = project.objects[app_target]
+        target["dependencies"].append(project.add("PBXTargetDependency", target=widget_target, targetProxy=reference))
+        embed = project.add("PBXBuildFile", fileRef=project.objects[widget_target]["productReference"],
+                            settings={"ATTRIBUTES": ["RemoveHeadersOnCopy"]})
+        target["buildPhases"].append(project.phase("PBXCopyFilesBuildPhase", [embed], name="Embed App Extensions",
+                                                  dstPath="", dstSubfolderSpec=13))
     path = folder / "Install.xcodeproj"
     path.mkdir()
     (path / "project.pbxproj").write_bytes(plistlib.dumps({
