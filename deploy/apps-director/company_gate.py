@@ -89,7 +89,7 @@ def dispatch(message, state, snapshot):
         from core.apps_ios_install import OWNER_GUIDE, status as ios_install_status
 
         try:
-            mailbox = Path(os.environ.get("DIRECTOR_APPS_MAC_MAILBOX", state / "mac-mailbox"))
+            mailbox = Path(os.environ.get("DIRECTOR_APPS_MAC_MAILBOX") or os.environ.get("COMPANY_MAC_MAILBOX") or state / "mac-mailbox")
             install = ios_install_status(state, mailbox, result["development_result"])
             if install is not None:
                 result["ios_install_build"] = install
