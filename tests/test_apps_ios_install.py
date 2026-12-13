@@ -96,7 +96,7 @@ def test_install_pins_reviewed_source_and_uploads_one_result(tmp_path, approved,
     with pytest.raises(ValueError):
         apps_ios_install.validate(dict(result, source_sha256="d" * 64), manifest)
     directory = mail / pending["request_id"]
-    assert read_json(directory / "activity.json")["stage"] == "ios_install_build"
+    assert read_json(directory / "activity.json")["build_status"] == result["status"]
     write_json(mission, dict(read_json(mission), stop_requested=True))
     assert not mac_test.live_mission(mail, manifest)
 

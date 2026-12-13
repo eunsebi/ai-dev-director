@@ -131,6 +131,8 @@ def mailbox_call(root, message, activity_config=None):
                 write_json(path, row)
             else:
                 return {"stored": True}
+        if row["stage"] == IOS_INSTALL_BUILD and row["status"] == "finished":
+            return {"stored": True}  # Publish only once the validated result is available.
         if activity_config:
             try:
                 publish_activity(activity_config, row)
@@ -148,6 +150,19 @@ def mailbox_call(root, message, activity_config=None):
                 raise ValueError("conflicting result")
             if not path.exists():
                 write_json(path, result)
+        if manifest.get("stage") == IOS_INSTALL_BUILD:
+            from core.apps_mac_activity import clean
+            try:
+                activity = directory / "activity.json"
+                with (directory / "activity.lock").open("a") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    row = clean(read_json(activity), manifest)
+                    row.update(status="finished", build_status=result["status"], exit_code=int(result["status"] != "succeeded"))
+                    write_json(activity, row)
+                if activity_config:
+                    publish_activity(activity_config, row)
+            except (OSError, ValueError, KeyError, TypeError):
+                pass  # Activity reporting must not affect delivery of the validated result.
         return {"stored": True}
     raise ValueError("invalid action")
 
