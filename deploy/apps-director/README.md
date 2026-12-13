@@ -51,6 +51,8 @@ The Mac verifies its pinned SSH host key. Keep this
 credential and the existing approval token on the Mac. The token file must
 contain only the bearer value and stay private.
 
+For live activity, append `--activity-conf /path/to/ops.env` to the NAS forced command after the site supports `apps_mac_activity`. The existing ops sender format supplies the ingest URL and ops token. The mailbox still stores results if publishing is unavailable.
+
 The Mac scheduler runs `python3 deploy/apps-director/mac_test.py tick <config.json>`
 once per interval, with the Director checkout on `PYTHONPATH`. Use a dedicated
 low-privilege Mac build account without development signing keys or personal

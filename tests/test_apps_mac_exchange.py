@@ -196,3 +196,31 @@ def test_linux_mission_resumes_from_both_mac_waits(tmp_path, monkeypatch):
     done = runner.run(job_id)
     assert done["status"] == "DONE" and done["steps"][0]["result"]["final_state"] == State.PASS
     assert len(builds) == 1
+
+def test_mailbox_publishes_only_accepted_activity_and_keeps_local_record(tmp_path, monkeypatch):
+    from core.apps_mac_exchange import write_json
+
+    request = "00000000-0000-4000-8000-000000000001"
+    sha = "a" * 64
+    folder = tmp_path / request
+    folder.mkdir()
+    write_json(folder / "request.json", dict(request=request, app="sample", stage="baseline", sourceSha256=sha))
+    now = mac_test.time.time()
+    sent = []
+
+    def publish(config, row):
+        sent.append((config, row))
+        raise OSError("simulated timeout")
+
+    monkeypatch.setattr(mac_test, "publish_activity", publish)
+    event = dict(program="swift-frontend", pid=70902, receiver_pid=70708, started_at=now - 40,
+                 updated_at=now, status="finished", exit_code=0, command="hidden")
+    message = dict(action="activity", request=request, sourceSha256=sha, activity=event)
+    conf = tmp_path / "ops.env"
+    assert mac_test.mailbox_call(tmp_path, message, conf) == {"stored": True}
+    assert mac_test.mailbox_call(tmp_path, message, conf) == {"stored": True}
+    assert len(sent) == 1
+    assert sent[0][0] == conf
+    assert sent[0][1]["pid"] == 70902
+    assert "command" not in sent[0][1]
+    assert read_json(folder / "activity.json")["exit_code"] == 0

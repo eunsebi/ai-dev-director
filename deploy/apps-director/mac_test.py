@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import zipfile
+from urllib.request import Request, urlopen
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -67,7 +68,22 @@ def live_mission(root, manifest):
         return False
 
 
-def mailbox_call(root, message):
+def publish_activity(config, row):
+    from buttons import env_values
+
+    env = env_values(config)
+    origin = env["PAPERCODE_INGEST_URL"].rstrip("/").removesuffix("/v1")
+    body = dict(kind="apps_mac_activity", source="apps-mac-mailbox",
+                generated_at=datetime.fromtimestamp(row["updated_at"], timezone.utc).isoformat(),
+                data={"run": row})
+    request = Request(origin + "/v1/ops/snapshot", json.dumps(body).encode(), method="POST",
+                      headers={"Content-Type": "application/json",
+                               "Authorization": "Bearer " + env["PAPERCODE_OPS_TOKEN"]})
+    with urlopen(request, timeout=1) as response:
+        response.read(4096)
+
+
+def mailbox_call(root, message, activity_config=None):
     action = message["action"]
     if action == "list":
         manifests = []
@@ -97,6 +113,14 @@ def mailbox_call(root, message):
             old = read_json(path) if path.exists() else {}
             if not old or (old["status"] != "finished" and row["updated_at"] >= old["updated_at"]):
                 write_json(path, row)
+            else:
+                return {"stored": True}
+        if activity_config:
+            try:
+                publish_activity(activity_config, row)
+            except (OSError, ValueError, KeyError):
+                # The existing mailbox and trial verification remain authoritative.
+                pass
         return {"stored": True}
     if action == "result":
         result = validate_result(message["result"], manifest)
@@ -355,6 +379,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=["mailbox", "tick"])
     parser.add_argument("path", type=Path)
+    parser.add_argument("--activity-conf", type=Path, help="NAS ops.env for live activity publishing")
     args = parser.parse_args()
     os.umask(0o077)
     if args.mode == "tick":
@@ -371,7 +396,7 @@ def main():
         if len(payload) > MAX_MESSAGE:
             parser.exit(2, "oversized mailbox request\n")
         try:
-            response = mailbox_call(args.path, json.loads(payload))
+            response = mailbox_call(args.path, json.loads(payload), args.activity_conf)
         except (KeyError, OSError, TypeError, ValueError):
             parser.exit(2, "invalid mailbox request\n")
         print(json.dumps(response, ensure_ascii=False))
