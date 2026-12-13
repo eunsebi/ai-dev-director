@@ -212,6 +212,48 @@ def scoped_resume(state):
     return None
 
 
+def due_limit_resume(state, now):
+    if state is None:
+        return None
+    for path in sorted((state / "data/missions").glob("MSN-*.json")):
+        if not buttons.MISSION_ID.fullmatch(path.stem):
+            continue
+        mission = buttons.load(path)
+        if not isinstance(mission, dict) or mission.get("mission_id") != path.stem:
+            continue
+        wait = mission.get("limit_wait")
+        if (mission.get("status") != "BLOCKED" or mission.get("stop_requested")
+                or mission.get("apps_mac_wait") or not isinstance(wait, dict)
+                or wait.get("auto_resume") is not True
+                or not re.fullmatch(r"apps:[a-z][a-z0-9-]{0,29}", str(mission.get("source", "")))
+                or not str(mission.get("blocked_reason") or "").startswith("USAGE_LIMIT")):
+            continue
+        after = wait.get("resume_after")
+        if type(after) in (int, float) and 0 < after <= now:
+            return path.stem
+    return None
+
+
+def resume_limit(command, control, state):
+    if not enough_memory():
+        return 0
+    with (control / "button-run.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+        mission = due_limit_resume(state, time.time())
+        if mission is None:
+            return 0
+        code = subprocess.run([*command, "resume", mission, "--automatic"], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+        if code == HELD:
+            return 0
+        with (control / "runs.log").open("a", encoding="utf-8") as log:
+            log.write(f"{time.strftime('%FT%T%z')} Limit resume {mission} exit={code}\n")
+        return code
+
+
 def resume_scoped(command, control, mission, request):
     used = control / "resumed-mac"
     if not enough_memory() or not auto_start.claim(used, request, {"mission": mission, "at": time.time()}):
@@ -250,7 +292,8 @@ def tick(private_compose, control, env_file, delegate=False, state=None):
     resume = scoped_resume(state)
     if resume and (control / "resumed-mac" / (resume[1] + ".json")).exists():
         resume = None
-    if not (ready or resume) or work.get("state") != "working" or work.get("pending") is not False:
+    limit_resume = due_limit_resume(state, time.time())
+    if not (ready or resume or limit_resume) or work.get("state") != "working" or work.get("pending") is not False:
         return 0
     with (control / "auto-start-run.lock").open("a") as lock:
         try:
@@ -267,6 +310,8 @@ def tick(private_compose, control, env_file, delegate=False, state=None):
                        "run", "--rm", "-T", "--interactive", "--name", JOB, "director"]
             if resume:
                 return resume_scoped(command, control, *resume)
+            if limit_resume:
+                return resume_limit(command, control, state)
             command.append("auto-start")
             approval = min(ready, key=lambda row: row["id"])
             return start(command, control, work, approval)

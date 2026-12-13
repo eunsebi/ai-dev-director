@@ -470,3 +470,37 @@ def test_scoped_mac_resume_requires_matching_mission_and_result(tmp_path):
     assert tick.scoped_resume(tmp_path) == (mission, request)
     (folder / "result.json").write_text(json.dumps({**item, "status": "passed", "sourceSha256": "b" * 64}))
     assert tick.scoped_resume(tmp_path) is None
+
+def test_tick_resumes_one_due_apps_limit_mission(tmp_path, host, monkeypatch):
+    folder = tmp_path / "data/missions"
+    folder.mkdir(parents=True)
+    make = lambda n: f"MSN-26121211123{n}-927ADEAE"
+
+    def record(n, after, **fields):
+        mid = make(n)
+        row = dict(mission_id=mid, source="apps:sample", status="BLOCKED",
+                   blocked_reason="USAGE_LIMIT_GUARD: OPENAI 5시간 90%",
+                   limit_wait={"resume_after": after, "auto_resume": True})
+        (folder / (mid + ".json")).write_text(json.dumps(dict(row, **fields)))
+
+    now = time.time()
+    record(0, now + 3600)
+    record(1, now - 60, stop_requested=True)
+    record(2, now - 60, source="discord")
+    record(3, now - 60)
+    record(4, now - 60)
+    assert tick.due_limit_resume(tmp_path, now) == make(3)
+    commands = []
+
+    def run(command, **kwargs):
+        commands.append(command)
+        return subprocess.CompletedProcess(command, tick.HELD)
+
+    monkeypatch.setattr(tick.subprocess, "run", run)
+    args = (Path("/private/compose.yaml"), host["control"], Path("/private/env"))
+    with (host["control"] / "button-run.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        assert tick.tick(*args, state=tmp_path) == 0
+        assert not commands
+    assert tick.tick(*args, state=tmp_path) == 0
+    assert [command[-4:] for command in commands] == [["director", "resume", make(3), "--automatic"]]
