@@ -85,6 +85,12 @@ class ProposalBuilder(AntigravityBuilder):
             'provider': self.provider, 'runtime': self.agent_family + '-cli', 'model': self.agent_family + '-cli'})
 
     def run(self, order, worktree_path, builder_fn=None):
+        result = self._propose(order, worktree_path, builder_fn)
+        if result.status == 'COMPLETED' and builder_fn is None:
+            generate_icon(Path(worktree_path).resolve(), order, result.files_modified)
+        return result
+
+    def _propose(self, order, worktree_path, builder_fn):
         if builder_fn is not None:
             return super().run(order, worktree_path, builder_fn)
         from core import usage
@@ -183,7 +189,7 @@ class ProposalBuilder(AntigravityBuilder):
                         omitted.append(rel)
         self.last_context_files = list(sources)          # in priority order: editable first
         self.last_omitted_files = omitted
-        prompt = ('You are the implementation Builder. Do not use tools. All source context is supplied below. '
+        prompt = ('You are the implementation Builder. Director executes scripts/make_icon.py when requested in ORDER.goal. Never propose PNG bytes. Do not use tools. All source context is supplied below. '
                   'Return ONLY JSON: {"files":[{"path":"relative/file.py","content":"complete file contents"}],'
                   '"edits":[{"path":"existing/file.py","old":"exact text copied from that file","new":"replacement text"}],'
                   '"deletes":["existing/file/to/remove"],"summary":"..."}. Prefer "edits" for changes to existing files - each "old" must appear EXACTLY ONCE in '
@@ -532,3 +538,32 @@ class ProposalBuilder(AntigravityBuilder):
                 raise ValueError(f'Edit for {rel} must match exactly once (found {count}); copy "old" verbatim and make it unique')
             new_contents[rel] = new_contents[rel].replace(old, new, 1)
         return new_contents
+
+
+def generate_icon(root, order, changed):
+    """Execute only a requested generator, export one bounded file through ORDER policy."""
+    rel = 'Sources/InstallApp/Assets.xcassets/AppIcon.appiconset/AppIcon.png'
+    script = root / 'scripts/make_icon.py'
+    if not (getattr(order, 'apps_trial', None) and '.director_worktrees' in root.parts
+            and 'make_icon.py' in order.goal and script.is_file()):
+        return
+    target = root / rel
+    if not SafetyPolicy.check_pre_tool_file_write(rel, str(root), order.allowed_paths, order.protected_paths)[0]:
+        return
+    if (script.resolve() != script or target.resolve() != target or script.stat().st_size >= 131072
+            or len(set(changed) | {rel}) > order.max_files_changed):
+        raise ValueError('Unsafe or oversized icon request')
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        output = Path(tmp) / rel
+        output.parent.mkdir(parents=True)
+        output.touch()
+        subprocess.run([sys.executable, '-IBS', str(Path(__file__).with_name('icon_worker.py').resolve())],
+                       input=script.read_bytes(), cwd=tmp, env={}, timeout=8, check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        data = output.read_bytes()
+        if not data.startswith(b'\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\4\0\0\0\4\0\x08\x02'):
+            raise ValueError('Expected RGB 1024px PNG')
+        target.parent.mkdir(parents=True, exist_ok=True)
+        output.replace(target)
+        if rel not in changed:
+            changed.append(rel)

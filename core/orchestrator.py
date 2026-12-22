@@ -438,6 +438,12 @@ class Orchestrator:
         except Exception:
             return False
 
+    def _mac_retry(self, run_id, baseline):
+        trial = baseline.get("mac_trial") or {}
+        return bool(trial.get("status") == "failed" and trial.get("approvedAt")
+                    and trial.get("failed", 0) > 0
+                    and (self._load_json(run_id, "mission_base.json") or {}).get("base_worktree"))
+
     def run_baseline_if_required(self, run_id: str, worktree_path: str, logger: logging.Logger,
                                  provenance_records: list, force: bool = False, allow_measure: bool = True):
         """Baseline verification on the clean worktree BEFORE the builder. Reuses persisted evidence unless force.
@@ -2003,7 +2009,7 @@ class Orchestrator:
         if curr_state == State.VERIFYING:
             if baseline_pass_count is None:
                 base = self.baseline_evidence(run_id)
-                if base is not None and base.get("passed", False):
+                if base is not None and (base.get("passed", False) or (self._proxy() and self._mac_retry(run_id, base))):
                     baseline_pass_count = int((base.get("test_counts") or {}).get("passed", 0) or 0)
                 elif base is not None:
                     return self._stop(run_id, State.HUMAN_REQUIRED, f"BASELINE_FAILED: persisted baseline did not pass ({base.get('summary')})", logger, provenance_records, "BASELINE_FAILED")
