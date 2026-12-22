@@ -174,3 +174,74 @@ def test_weekly_wait_is_recorded_and_never_scheduled(tmp_path, monkeypatch):
     assert len(calls) == 1
     (state / 'phase3-limits/snapshot.json').write_text(json.dumps(_snap(now + 400000, five=0, week=0)))
     assert tick.due_limit_resume(state, now + 400000) is None
+
+
+def test_expired_retry_approval_asks_again_and_resumes_after_approval(tmp_path, monkeypatch):
+    """24h approval ended: a renewal card is published once, the owner is told once, approval resumes the mission."""
+    from datetime import timedelta
+    from pathlib import Path
+    from core import apps_mac_setup
+    from core.apps_mac_exchange import read_json, write_json
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / 'deploy/apps-director'))
+    import auto_start_tick as tick
+    calls = []
+    monkeypatch.setattr(tick.retry_wait.runpy, 'run_path', lambda _: {'send': lambda *a: calls.append(a)})
+    mid, app = 'MSN-261221175624-3EA53B30', 'app-abc'
+    state = tmp_path / 'state'
+    mailbox = state / 'mac-mailbox'
+    (state / 'data/missions').mkdir(parents=True)
+    mailbox.mkdir()
+    allow = ['Sources/*']
+    now = datetime.now(timezone.utc)
+    try:
+        apps_mac_setup.ensure(mailbox, app, 'ios', allow, now - timedelta(hours=26), mission=mid)
+    except apps_mac_setup.SetupPending:
+        pass
+    old = read_json(mailbox / '.apps-mac-setup' / f'{app}-scope.json')
+    proof = {k: old[k] for k in ('app', 'request', 'sourceSha256')}
+    write_json(mailbox / old['request'] / 'result.json', dict(proof, status='passed', passed=1, failed=0,
+               approvedAt=(now - timedelta(hours=25)).isoformat()))
+    t = dict(mailbox=mailbox, app=app, allow=allow)
+    m = dict(mission_id=mid, source='apps:' + app, auto_apply='off', goal='x\n기획 확정: x\n목업 SHA256: x',
+             max_steps=20, status='BLOCKED', steps=[{}] * 19,
+             approved_retry=dict(approval=old['request'], approvalSha=old['sourceSha256'], mission=mid,
+                                 policy=scope_policy(app, 'ios', allow, mid), start=16))
+    ts = now.timestamp()
+    reason = apps_retry.hold(m, t, _snap(ts), ts)
+    new = read_json(mailbox / '.apps-mac-setup' / f'{app}-scope.json')
+    assert reason.startswith('맥 승인 갱신 대기 · ') and new['request'] in reason and m['apps_mac_wait'] is True
+    assert new['request'] != old['request'] and new['sourceSha256'] == old['sourceSha256']
+    assert (new['stage'], new['mission'], new['target']) == ('setup', mid, app)
+    assert new['changeSummary'] == old['changeSummary'] and (mailbox / old['request'] / 'superseded').exists()
+    assert apps_retry.hold(m, t, _snap(ts), ts) == reason            # no second card while waiting
+    m['blocked_reason'] = reason
+    (state / 'data/missions' / f'{mid}.json').write_text(json.dumps(m, ensure_ascii=False))
+    for _ in range(2):
+        tick.retry_wait.notify_renewals(state, tmp_path, 'alert.py')
+    assert len(calls) == 1 and calls[0][2] == 'apps' and '24시간' in calls[0][0] and '19단계부터' in calls[0][0]
+    assert tick.scoped_resume(state) is None                          # nothing to resume before approval
+    write_json(mailbox / new['request'] / 'result.json', dict({k: new[k] for k in ('app', 'request', 'sourceSha256')},
+               status='passed', passed=1, failed=0, approvedAt=now.isoformat()))
+    assert tick.scoped_resume(state) == (mid, new['request'])
+    assert apps_retry.hold(m, t, _snap(ts), ts) is None
+    assert m['approved_retry']['approval'] == new['request'] and m['approval_history'][0]['approval'] == old['request']
+    # a plain Mac test keeps using the (renewed) app grant without asking again
+    assert apps_mac_setup.ensure(mailbox, app, 'ios', allow, now + timedelta(hours=30), mission=mid) == new
+
+
+def test_mac_failure_names_are_recorded_and_validated():
+    from importlib import import_module
+    from core.apps_mac_exchange import validate_result
+    mac = import_module('deploy.apps-director.mac_test')
+    out = ("Test Case '-[InstallCoreTests.ReleaseComplianceTests testStoreKitConfiguration]' failed (0.004 seconds).\n"
+           "Test Case '-[InstallCoreTests.ReleaseComplianceTests testReleaseIcon]' passed (0.1 seconds).\n")
+    assert mac.failure_names(out) == ['ReleaseComplianceTests.testStoreKitConfiguration']
+    manifest = dict(app='app-abc', request='r', sourceSha256='s', stage='baseline')
+    result = dict(app='app-abc', request='r', sourceSha256='s', status='failed', passed=27, failed=1,
+                  approvedAt='2026-12-23T03:52:00+00:00', failures=['ReleaseComplianceTests.testStoreKitConfiguration'])
+    assert validate_result(result, manifest) == result
+    import pytest
+    for bad in (dict(result, status='passed', failed=0), dict(result, failures=['a b']), dict(result, failures=[])):
+        with pytest.raises(ValueError):
+            validate_result(bad, manifest)
+

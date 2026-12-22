@@ -211,6 +211,11 @@ def publish(mailbox, app, stage, root, allow, manifest_path, goal="", platform=N
     return manifest
 
 
+MAX_FAILURE_NAMES = 20
+FAILURE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.]{0,199}")
+BUILD_OR_RUN_ERROR = "BUILD_OR_RUN_ERROR"
+
+
 def validate_result(result, manifest):
     from core.apps_ios_install import KIND, validate as validate_install
 
@@ -229,6 +234,15 @@ def validate_result(result, manifest):
                 or any(value != "PASS" for value in cases.values()) or manifest["stage"] not in ("baseline", "changed")):
             raise ValueError("invalid named Mac test results")
         keys.add("cases")
+    if isinstance(result, dict) and "failures" in result:
+        # Names of failing tests (or the build/run marker) so a failed Mac run says what failed.
+        failures = result["failures"]
+        if (not isinstance(failures, list) or not 0 < len(failures) <= MAX_FAILURE_NAMES
+                or len(set(failures)) != len(failures)
+                or not all(isinstance(name, str) and FAILURE_NAME.fullmatch(name) for name in failures)
+                or manifest.get("stage") not in ("baseline", "changed") or result.get("status") not in ("failed", "timeout")):
+            raise ValueError("invalid Mac failure names")
+        keys.add("failures")
     statuses = {"passed", "failed", "expired", "consumed", "timeout"}
     if manifest.get("stage") in ("company", "setup"):
         statuses.add("hold")
@@ -298,7 +312,8 @@ def verify_remote(mailbox, app, stage, worktree, allow, run_dir, goal="", *, emp
     passed, failed = result["passed"], result["failed"]
     ok = result["status"] == "passed"
     return {
-        "passed": ok, "summary": f"Mac test: {result['status']}",
+        "passed": ok, "summary": f"Mac test: {result['status']}" + (
+            " (실패: " + ", ".join(result["failures"]) + ")" if result.get("failures") else ""),
         "test_counts": {"passed": passed, "failed": failed, "total": passed + failed},
         "build_errors": [], "build_errors_source": None,
         "build": {"executed": False, "passed": True},

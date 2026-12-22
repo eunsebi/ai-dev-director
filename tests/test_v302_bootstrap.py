@@ -96,3 +96,15 @@ def test_empty_project_prepares_and_requires_real_tests(tmp_path, with_product_t
     assert result['baseline_verification']['passed'] is True
     assert result['baseline_verification']['test_counts']['passed'] == 1
     assert result['final_state'] == ('PASS' if with_product_test else 'FAIL')
+
+
+def test_snapshot_keeps_new_intent_to_add_storekit_resources(tmp_path):
+    # 2026-12-23: a milestone's new Pro.storekit (git add -N) vanished from the next milestone's snapshot.
+    p = Path(prepare_project(tmp_path / 'app'))
+    (p / 'Sources/InstallCore/Resources').mkdir(parents=True)
+    for rel in ('Sources/InstallCore/Resources/Pro.storekit', 'Sources/InstallApp.entitlements', 'Sources/Info.plist'):
+        (p / rel).write_text('{"products": []}\n')
+        git(p, 'add', '-N', '--', rel)
+    tree = git(p, 'ls-tree', '-r', '--name-only', snapshot(p))
+    assert 'Sources/InstallCore/Resources/Pro.storekit' in tree
+    assert 'Sources/InstallApp.entitlements' in tree and 'Sources/Info.plist' in tree

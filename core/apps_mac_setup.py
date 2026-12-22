@@ -84,7 +84,7 @@ class SetupPending(Exception):
     pass
 
 
-def ensure(mailbox, app, platform, source, now=None, *, mission=None):
+def ensure(mailbox, app, platform, source, now=None, *, mission=None, max_age=None):
     """Return once the Mac applied this app's setup; otherwise publish or wait with a visible reason."""
     now = now or datetime.now(timezone.utc)
     mailbox = Path(mailbox)
@@ -103,7 +103,10 @@ def ensure(mailbox, app, platform, source, now=None, *, mission=None):
             if path.exists():
                 result = validate_result(read_json(path), manifest)
                 if result["status"] == "passed":
-                    return manifest
+                    # max_age: an approved Apps retry (core/apps_retry.py) lasts 24 hours; after that the same scope
+                    # is published again so the owner gets a new Discord/결재함 button. Plain Mac tests keep the grant.
+                    if max_age is None or now - datetime.fromisoformat(result["approvedAt"]) < max_age:
+                        return manifest
                 if result["status"] in ("hold", "failed", "timeout"):
                     reason = "거절" if result["status"] == "hold" else "반영 실패"
                     raise SetupPending(f"맥 사용 결재 {reason} ({app} 맥 시험 설정, {manifest['request']}) · 운영자 확인 필요")

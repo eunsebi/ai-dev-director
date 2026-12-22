@@ -1,5 +1,5 @@
 """Bounded continuation for explicitly opted-in Apps missions."""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import json
 
@@ -20,13 +20,21 @@ def hold(mission, transfer, snapshot, now):
                 or policy["mission"] != mission["mission_id"] or mission["max_steps"] > MAX_STEPS
                 or policy["policy"] != scope_policy(app, "ios", transfer["allow"], mission["mission_id"])):
             return "미션 승인 범위 확인 필요"
-        path = Path(transfer["mailbox"]) / request_id(policy["approval"])
-        result = json.loads((path / "result.json").read_text())
-        approved = datetime.fromisoformat(result["approvedAt"]).timestamp()
-        if (result["app"] != "apps-mac-setup" or result["request"] != policy["approval"]
-                or result["sourceSha256"] != policy["approvalSha"] or result["status"] != "passed"
-                or (path / "superseded").exists() or not 0 <= now - approved < 86400):
-            return "맥 승인 갱신 필요"
+        for attempt in range(2):
+            path = Path(transfer["mailbox"]) / request_id(policy["approval"])
+            result = json.loads((path / "result.json").read_text())
+            approved = datetime.fromisoformat(result["approvedAt"]).timestamp()
+            if (result["app"] == "apps-mac-setup" and result["request"] == policy["approval"]
+                    and result["sourceSha256"] == policy["approvalSha"] and result["status"] == "passed"
+                    and not (path / "superseded").exists() and 0 <= now - approved < 86400):
+                break
+            # The 24-hour Mac approval ended: ask for the same scope again (a new Discord/결재함 button)
+            # and continue with the renewed approval once the owner approves it.
+            waiting = renew(mission, transfer, now) if attempt == 0 else None
+            if waiting:
+                return waiting
+            if attempt or mission["approved_retry"]["approval"] == result["request"]:
+                return "맥 승인 갱신 필요"
         # A usage hold is written to the mission as a structured `limit_wait` (reason, AI, reset, resume time),
         # so the NAS scheduler resumes it after the reset and the company board can show it.
         from importlib import import_module
@@ -48,6 +56,29 @@ def hold(mission, transfer, snapshot, now):
             return waits.record(mission, waits.recheck(now, expires, reason))
     except (TypeError, KeyError, ValueError, OSError, AttributeError):
         return "재개 근거 확인 필요"
+
+
+def renew(mission, transfer, now):
+    """Publish (or pick up) a renewed Mac-use approval for the same mission scope.
+
+    Returns a blocking reason while the owner has not approved it; None once the mission uses the renewal.
+    """
+    from core.apps_mac_setup import SetupPending, ensure
+    policy = mission["approved_retry"]
+    try:
+        grant = ensure(transfer["mailbox"], transfer["app"], "ios", transfer["allow"],
+                       datetime.fromtimestamp(now, timezone.utc), mission=mission["mission_id"],
+                       max_age=timedelta(hours=24))
+    except SetupPending as exc:
+        mission["apps_mac_wait"] = True     # the NAS scheduler resumes the mission when this request is approved
+        return "맥 승인 갱신 대기 · " + str(exc)
+    if grant.get("policy") != policy["policy"] or grant["request"] == policy["approval"]:
+        return None
+    mission.setdefault("approval_history", []).append(dict(
+        approval=policy["approval"], approvalSha=policy["approvalSha"],
+        replaced_by=grant["request"], at=datetime.fromtimestamp(now, timezone.utc).isoformat()))
+    policy.update(approval=grant["request"], approvalSha=grant["sourceSha256"])
+    return None
 
 
 def exhausted(mission):

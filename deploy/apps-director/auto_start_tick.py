@@ -359,6 +359,7 @@ def main():
         try:
             retry_wait.reconcile(state, args.control_dir, buttons.load(state / "phase3-limits/snapshot.json"),
                                  time.time(), values.get("APPS_RETRY_ALERT_SCRIPT"))
+            retry_wait.notify_renewals(state, args.control_dir, values.get("APPS_RETRY_ALERT_SCRIPT"))
         except (ValueError, TypeError, KeyError, OSError, subprocess.SubprocessError):
             print("Apps quota reconciliation deferred", file=sys.stderr)
     button_failed = False

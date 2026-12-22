@@ -10,7 +10,11 @@ SOURCE_ROOT = Path(__file__).resolve().parents[1]
 SUFFIXES = {'.py', '.pyi', '.md', '.txt', '.toml', '.yaml', '.yml', '.json', '.js', '.cjs', '.mjs', '.ts', '.tsx', '.jsx', '.vue',
             '.html', '.css', '.scss', '.sql', '.rs', '.go', '.java', '.kt', '.swift', '.c', '.h', '.cpp', '.cs', '.gradle', '.xml',
             '.ini', '.cfg', '.csv', '.bat', '.cmd', '.sh', '.ps1', '.svg', '.png', '.jpg', '.jpeg', '.webp', '.gif', '.ico',
-            '.mq5', '.mqh', '.mq4', '.set'}
+            '.mq5', '.mqh', '.mq4', '.set',
+            # Apple app resources: a new StoreKit configuration was dropped between milestones and the next Mac
+            # baseline failed its StoreKit compliance test (2026-12-23).
+            '.storekit', '.plist', '.entitlements', '.xcstrings', '.strings', '.stringsdict', '.xcconfig',
+            '.m', '.mm', '.metal', '.modulemap', '.resolved', '.xcprivacy'}
 
 def git(root, *args, env=None):
     p = subprocess.run(['git', *args], cwd=str(root), env=env, input='', capture_output=True,

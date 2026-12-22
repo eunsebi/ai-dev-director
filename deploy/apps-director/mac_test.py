@@ -18,7 +18,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from core.apps_mac_exchange import (
-    APP, MAX_MESSAGE, SHA, extract, read_json, request_id, validate_result, write_json,
+    APP, BUILD_OR_RUN_ERROR, FAILURE_NAME, MAX_FAILURE_NAMES, MAX_MESSAGE, SHA, extract, read_json, request_id,
+    validate_result, write_json,
 )
 from core.apps_mac_runner import TrialRunner
 from core.apps_ios_install import KIND as IOS_INSTALL_BUILD, check_manifest as check_install_manifest
@@ -243,8 +244,23 @@ def execute(app, folder, activity=None):
     output = result.stdout + "\n" + result.stderr
     cases = {name: "PASS" for name in TESTS if re.search(
         r"^Test Case '[^'\n]*[ .]" + name + r"\]?' passed \(", output, re.M)}
+    failures = failure_names(output) if status != "passed" else []
+    if status != "passed" and not failures:
+        failures = [BUILD_OR_RUN_ERROR]   # the build or the runner failed before any test reported
     return {"status": status, "passed": counts["passed"], "failed": counts["failed"],
-            **({"cases": cases} if cases else {})}
+            **({"cases": cases} if cases else {}), **({"failures": failures} if failures else {})}
+
+
+def failure_names(output):
+    """Failing XCTest/swift-testing names, e.g. 'ReleaseComplianceTests.testStoreKitConfiguration'."""
+    names = []
+    for match in re.finditer(r"^Test Case '(?:-\[)?([^'\]\n]+?)\]?' failed \(", output, re.M):
+        parts = match[1].replace(" ", ".").split(".")
+        names.append(".".join(parts[-2:]))
+    for match in re.finditer(r"^\S+ Test (\w+)\(\)(?: \S+)* failed after", output, re.M):
+        names.append(match[1])
+    names = [n for n in dict.fromkeys(names) if FAILURE_NAME.fullmatch(n)]
+    return names[:MAX_FAILURE_NAMES]
 
 
 def execute_company(kind, settings, folder):

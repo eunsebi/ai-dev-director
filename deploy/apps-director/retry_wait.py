@@ -170,3 +170,44 @@ def reconcile(state, control, snapshot, now, sender):
                 notify_manual(control, path.stem, wait, sender)
             except (OSError, ValueError, TypeError, KeyError):
                 continue
+
+
+RENEWAL = re.compile(r"^맥 승인 갱신 대기 · .*?([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})")
+
+
+def renewal_text(mid, m, rid):
+    step, budget = len(m.get('steps') or []), m.get('max_steps')
+    return (f"🔑 Apps 미션 {mid}: 맥 사용 승인 24시간이 끝나 {step}단계에서 멈췄어요.\n"
+            f"할 일: 디스코드 Apps 채널의 「맥 사용 결재」 카드(요청 {rid[:8]})에서 승인을 누르거나, "
+            f"관리 화면 결재함의 같은 맥 사용 승인 건을 승인해 주세요. 카드는 맥이 켜져 있을 때 올라와요.\n"
+            f"누르면: 이 앱의 맥 빌드·시험을 다시 24시간 허용하고, 2분 안에 같은 미션이 {step}단계부터 자동으로 이어져요"
+            f"(현재 {budget}단계 예산, 최대 22단계·연속 3회 실패 시 중단). 원본 적용·배포·제출은 하지 않아요.\n"
+            f"거절하거나 두면: 미션은 멈춘 채로 기다려요.")
+
+
+def notify_renewals(state, control, sender):
+    """Tell the owner once, in plain words, where to approve a renewed Mac-use approval and what follows."""
+    if not sender:
+        return
+    for path in sorted((state / 'data/missions').glob('MSN-*.json')):
+        try:
+            if path.is_symlink() or not re.fullmatch(r'MSN-\d{12}-[A-F0-9]{8}', path.stem):
+                continue
+            m = json.loads(path.read_bytes())
+            found = RENEWAL.match(str(m.get('blocked_reason') or ''))
+            if (not found or not m.get('approved_retry') or m.get('status') != 'BLOCKED' or not m.get('apps_mac_wait')
+                    or m.get('stop_requested') or m.get('mission_id') != path.stem):
+                continue
+            rid = found[1]
+            folder = state / 'mac-mailbox' / rid
+            request = json.loads((folder / 'request.json').read_bytes())
+            if (request.get('stage') != 'setup' or request.get('mission') != path.stem
+                    or (folder / 'result.json').exists() or (folder / 'superseded').exists()):
+                continue
+            sent = Path(control) / ('mac-renewal-' + rid)
+            if sent.exists():
+                continue
+            runpy.run_path(str(sender))['send'](renewal_text(path.stem, m, rid), 'mac-renewal-' + rid, 'apps')
+            sent.touch(mode=0o600)
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
