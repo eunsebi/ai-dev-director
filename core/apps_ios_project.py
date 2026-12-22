@@ -135,6 +135,12 @@ def integrate(folder, app):
                                 [project.file(path.relative_to(folder), root) for path in app_files],
                                 app_resources, products, package, libraries)
     targets = [app_target]
+    if app == "app-99ee7b96c18418":
+        config = project.objects[app_target]["buildConfigurationList"]
+        for key in project.objects[config]["buildConfigurations"]:
+            project.objects[key]["buildSettings"]["INFOPLIST_KEY_NSFaceIDUsageDescription"] = (
+                "Unlock your private notes with Face ID. Face ID로 잠긴 메모를 엽니다.")
+
     if assets.is_dir():
         config = project.objects[app_target]["buildConfigurationList"]
         for key in project.objects[config]["buildConfigurations"]:

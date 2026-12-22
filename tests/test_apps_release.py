@@ -76,3 +76,17 @@ def test_product_review_requires_same_mac_snapshot(tmp_path, monkeypatch):
     monkeypatch.setattr(exchange, "bundle", lambda *_: b"changed")
     with pytest.raises(ValueError, match="Source changed"):
         release.final_review(orch, step, "goal", {})
+
+
+def test_memo_install_face_id_only_for_memo(tmp_path):
+    for app in ("app-99ee7b96c18418", "app-aaaaaaaaaaaaaa"):
+        folder = tmp_path / app
+        entry = folder / 'Sources/InstallApp'
+        entry.mkdir(parents=True)
+        (entry / 'Main.swift').write_text('import SwiftUI')
+        (folder / 'Package.swift').touch()
+        project = plistlib.loads((integrate(folder, app) / 'project.pbxproj').read_bytes())
+        settings = [v['buildSettings'] for v in project['objects'].values() if 'buildSettings' in v]
+        assert any(v.get('TARGETED_DEVICE_FAMILY') == '1' and v.get('IPHONEOS_DEPLOYMENT_TARGET') == '17.0' for v in settings)
+        assert any(v.get('GENERATE_INFOPLIST_FILE') == 'YES' and v.get('INFOPLIST_KEY_NSFaceIDUsageDescription')
+                   for v in settings) == (app == "app-99ee7b96c18418")
