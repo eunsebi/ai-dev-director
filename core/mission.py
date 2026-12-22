@@ -344,6 +344,14 @@ class MissionRunner:
                 if apps_release.commercial(mission["goal"]):
                     review = orch._load_json(step["run_id"], "review.json") or {}
                     missing = apps_release.missing(mission["goal"], result, review)
+                    if (missing == ["아이콘·화면·데이터 독립 검토"] and review.get("verdict") == "pass"
+                            and not any(review.get(k) for k in ("p0", "p1", "forbidden_deletions"))
+                            and orch.config.get("apps_mac_transfer")):
+                        try:
+                            review = apps_release.final_review(orch, step, mission["goal"], review)
+                        except Exception as exc:
+                            return self._finish(mission, "INCOMPLETE", blocked="출시 재검토 오류 · " + type(exc).__name__)
+                        missing = apps_release.missing(mission["goal"], result, review)
                     if missing:
                         return self._finish(mission, "INCOMPLETE", blocked="출시 검증 실패 · " + ", ".join(missing))
             return self._finish(mission, "DONE", summary=plan.get("summary") or plan.get("reason", ""))

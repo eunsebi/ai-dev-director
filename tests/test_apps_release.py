@@ -46,3 +46,33 @@ def test_named_xctest_proof(tmp_path, monkeypatch):
     assert result["cases"] == dict.fromkeys(release.TESTS, "PASS")
     assert result["status"] == "passed"
     assert not release.review_ok(dict(verdict="pass", summary=release.REVIEW))
+
+
+def test_product_review_requires_same_mac_snapshot(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import io
+    import zipfile
+    import pytest
+    from core import apps_mac_exchange as exchange
+    from schemas.review_result import ReviewResultSchema
+    source = io.BytesIO()
+    with zipfile.ZipFile(source, "w") as archive:
+        archive.writestr("Sources/App.swift", "actual product")
+    monkeypatch.setattr(exchange, "bundle", lambda *_: source.getvalue())
+    common = dict(app="memo", request="rid", sourceSha256=exchange.digest(source.getvalue()))
+    trial = dict(common, status="passed", passed=18, failed=0, approvedAt="2026-12-22T00:00:00Z")
+    files = {"mac-changed.json": dict(common, stage="changed"),
+             "verification.json": dict(mac_trial=trial, passed=True)}
+    def inspect(order, diff, *args, **kwargs):
+        assert "actual product" in diff and "구성안 대조" in order.goal
+        return ReviewResultSchema(verdict="pass", summary="insufficient")
+    orch = SimpleNamespace(config={"apps_mac_transfer": {"app": "memo", "allow": []}},
+                           reviewer=SimpleNamespace(review=inspect), sm=SimpleNamespace(log_audit=lambda *_: None),
+                           _load_json=lambda _, key: files.get(key),
+                           _save_json=lambda _, key, val: files.update({key: val}))
+    step = dict(run_id="id", order={"goal": "step"}, result=dict(worktree_path=str(tmp_path), mac_trial=trial))
+    assert not release.review_ok(release.final_review(orch, step, "goal", {"summary": "step"}))
+    assert files["step_review.json"]["summary"] == "step"
+    monkeypatch.setattr(exchange, "bundle", lambda *_: b"changed")
+    with pytest.raises(ValueError, match="Source changed"):
+        release.final_review(orch, step, "goal", {})
