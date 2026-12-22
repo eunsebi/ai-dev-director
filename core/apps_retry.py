@@ -27,14 +27,25 @@ def hold(mission, transfer, snapshot, now):
                 or result["sourceSha256"] != policy["approvalSha"] or result["status"] != "passed"
                 or (path / "superseded").exists() or not 0 <= now - approved < 86400):
             return "맥 승인 갱신 필요"
+        # A usage hold is written to the mission as a structured `limit_wait` (reason, AI, reset, resume time),
+        # so the NAS scheduler resumes it after the reset and the company board can show it.
+        from importlib import import_module
+        waits = import_module("deploy.apps-director.retry_wait")
+        expires = approved + 86400
+        try:
+            wait = waits.waiting(snapshot, now, expires)
+        except (TypeError, KeyError, ValueError, AttributeError) as exc:
+            wait = waits.recheck(now, expires, exc)
+        if wait:
+            return waits.record(mission, wait)
         reason = quota_hold(snapshot, now)
-        if reason:
-            return reason
         for provider in ("ANTHROPIC", "OPENAI"):
             item = snapshot["providers"][provider]
             values = {w["label"]: w["used_percent"] for w in item["windows"]}
             if now - item["checked_at"] > 900 or not (0 <= values["5시간"] < 85 and 0 <= values["주간"] < 90):
-                return provider + " 사용량 상한 또는 갱신 필요"
+                reason = reason or provider + " 사용량 상한 또는 갱신 필요"
+        if reason:
+            return waits.record(mission, waits.recheck(now, expires, reason))
     except (TypeError, KeyError, ValueError, OSError, AttributeError):
         return "재개 근거 확인 필요"
 

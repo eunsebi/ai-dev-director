@@ -157,12 +157,28 @@ def run_auto_start(parser, store, start_goal_mission):
     return 0 if not result or result["status"] == "DONE" else 1
 
 
+def limit_resume_allowed(mission, now):
+    """An automatic resume of an approved retry waits for its reset and stays inside the approval.
+
+    Weekly holds and an approval that ended first never resume automatically (the owner can still resume).
+    """
+    wait = mission.get("limit_wait") or {}
+    if not wait.get("reason_code"):
+        return True
+    try:
+        return wait.get("auto_resume") is True and wait["resume_after"] <= now < wait["approval_expires_at"]
+    except (KeyError, TypeError):
+        return False
+
+
 def run_or_resume(args, parser, store, start_goal_mission, mission_runner, active_session_id):
     if args.command == "resume" and not re.fullmatch(r"MSN-\d{12}-[0-9A-F]{8}", args.mission_id):
         parser.error("잘못된 미션 식별자입니다.")
     existing = store.load(args.mission_id) if args.command == "resume" else None
     if args.command == "resume" and not existing:
         parser.error("등록된 Apps 미션을 지정하세요.")
+    if existing and getattr(args, "automatic", False) and not limit_resume_allowed(existing, time.time()):
+        return HELD
     source = existing["source"] if existing else "apps:" + args.app
     app = project({"source": source})
     entry = projects().get(app) or {}

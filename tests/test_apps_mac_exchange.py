@@ -146,7 +146,8 @@ def test_unbound_or_invalid_approval_never_executes(tmp_path, monkeypatch):
     assert trial.claim("sample", rid, deadline, lambda: False, pytest.fail, source_sha=sha) == "invalid"
 
 
-def test_linux_mission_resumes_from_both_mac_waits(tmp_path, monkeypatch):
+@pytest.mark.parametrize("quota_pause", [False, True])
+def test_linux_mission_resumes_from_both_mac_waits(tmp_path, monkeypatch, quota_pause):
     from types import SimpleNamespace
 
     from core import apps_flow, mission
@@ -179,6 +180,68 @@ def test_linux_mission_resumes_from_both_mac_waits(tmp_path, monkeypatch):
                                       "request": proof["request"], "sourceSha256": proof["sourceSha256"]})
 
     job_id = job["mission_id"]
+    if quota_pause:
+        # Entry to exit through the real approved-retry hold: pause -> structured wait -> reset -> resume.
+        import json
+        import time
+        from importlib import import_module
+        from uuid import uuid4
+        from core import apps_release, subscription_limits
+        from core.apps_mac_setup import scope_policy
+        monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "deploy/apps-director"))
+        import auto_start_tick as tick
+        apps = import_module("deploy.apps-director.apps")
+        t0 = time.time()
+        clock = {"t": t0}
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime.fromtimestamp(clock["t"], tz)
+
+        monkeypatch.setattr(mission, "datetime", Clock)
+        monkeypatch.setattr(apps_release, "commercial", lambda goal: True)
+        monkeypatch.setattr(apps_release, "missing", lambda *args, **kwargs: [])
+        rid = str(uuid4())
+        (mailbox / rid).mkdir()
+        (mailbox / rid / "result.json").write_text(json.dumps(dict(
+            app="apps-mac-setup", request=rid, sourceSha256="f" * 64, status="passed",
+            approvedAt=datetime.fromtimestamp(t0 - 3600, timezone.utc).isoformat())))
+        record = runner.store.load(job_id)
+        record["approved_retry"] = dict(approval=rid, approvalSha="f" * 64, mission=job_id, platform="ios", start=0,
+                                        policy=scope_policy("sample", "ios", ["feature.py", "tests/*.py"], job_id))
+        runner.store.save(record)
+
+        def reading(checked, openai_five, status):
+            return {"providers": {p: dict(checked_at=checked, status="allowed" if p == "ANTHROPIC" else status, windows=[
+                dict(label="5시간", used_percent=36 if p == "ANTHROPIC" else openai_five, resets_at=t0 + 60),
+                dict(label="주간", used_percent=80, resets_at=t0 + 5000)]) for p in ("OPENAI", "ANTHROPIC")}}
+
+        current = [reading(t0, 100, "rejected")]
+        monkeypatch.setattr(subscription_limits, "external_apps_snapshot", lambda: current[0])
+        paused = runner.run(job_id)
+        wait = paused["limit_wait"]
+        assert paused["status"] == "BLOCKED" and paused["blocked_reason"].startswith("USAGE_LIMIT_GUARD: OPENAI 5시간")
+        assert (wait["reason_code"], wait["provider"], wait["resets_at"], wait["resume_after"]) == (
+            "FIVE_HOUR_LIMIT", "OPENAI", t0 + 60, t0 + 61)
+        assert paused["steps"][0].get("run_id") is None and not builds
+        state = tmp_path / "state"
+        (state / "data").mkdir(parents=True)
+        (state / "data/missions").symlink_to(tmp_path / "missions")
+        (state / "phase3-limits").mkdir()
+        (state / "phase3-limits/snapshot.json").write_text(json.dumps(current[0]))
+        assert tick.due_limit_resume(state, t0 + 30) is None       # before the reset
+        assert tick.due_limit_resume(state, t0 + 62) is None       # no reading taken after the reset yet
+        assert not apps.limit_resume_allowed(paused, t0 + 30)
+        clock["t"] = t0 + 70
+        current[0] = reading(t0 + 65, 0, "allowed")
+        current[0]["providers"]["OPENAI"]["windows"][0]["resets_at"] = t0 + 18000
+        current[0]["providers"]["ANTHROPIC"]["windows"][0]["resets_at"] = t0 + 18000
+        (state / "phase3-limits/snapshot.json").write_text(json.dumps(current[0]))
+        assert tick.due_limit_resume(state, t0 + 70) == job_id
+        assert apps.limit_resume_allowed(runner.store.load(job_id), t0 + 70)
+        assert tick.due_limit_resume(state, t0 + 3600 * 23 + 1) is None   # approval ended
+        runner.reopen(job_id)
     baseline = runner.run(job_id)
     assert baseline["status"] == "BLOCKED" and baseline["apps_mac_wait"]
     run_id = baseline["steps"][0]["run_id"]
@@ -195,6 +258,10 @@ def test_linux_mission_resumes_from_both_mac_waits(tmp_path, monkeypatch):
     runner.reopen(job_id)
     done = runner.run(job_id)
     assert done["status"] == "DONE" and done["steps"][0]["result"]["final_state"] == State.PASS
+    if quota_pause:
+        assert done["steps"][0]["result"]["review_verdict"] == "pass"
+        assert done["limit_history"][-1]["provider"] == "OPENAI"
+        assert done["limit_history"][-1]["reason_code"] == "FIVE_HOUR_LIMIT" and done["limit_wait"] is None
     assert len(builds) == 1
 
 def test_mailbox_publishes_only_accepted_activity_and_keeps_local_record(tmp_path, monkeypatch):

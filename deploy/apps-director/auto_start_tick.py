@@ -21,6 +21,7 @@ import auto_start
 import buttons
 import console_tick
 import quota_tick
+import retry_wait
 
 JOB = "apps-director-auto-start"
 HELD = 75  # apps.py auto-start: nothing was tried
@@ -230,6 +231,21 @@ def due_limit_resume(state, now):
             continue
         after = wait.get("resume_after")
         if type(after) in (int, float) and 0 < after <= now:
+            if wait.get("reason_code") is not None:
+                # Approved retry (retry_wait.py): only after the reset, inside the approval, and only when a
+                # reading taken after the reset shows no hold. Nothing is started before that.
+                if wait.get("reason_code") not in (retry_wait.FIVE_HOUR, retry_wait.RECHECK):
+                    continue
+                try:
+                    since = wait["resets_at"] if wait["reason_code"] == retry_wait.FIVE_HOUR else wait["since"]
+                    if not since < now < wait["approval_expires_at"]:
+                        continue
+                    snapshot = buttons.load(state / "phase3-limits/snapshot.json") or {}
+                    if (any(snapshot["providers"][p]["checked_at"] <= since for p in ("OPENAI", "ANTHROPIC"))
+                            or retry_wait.waiting(snapshot, now, wait["approval_expires_at"])):
+                        continue
+                except (ValueError, TypeError, KeyError):
+                    continue
             return path.stem
     return None
 
@@ -337,6 +353,14 @@ def main():
             raise ValueError("APPS_DIRECTOR_HOME must be absolute")
     except (OSError, ValueError, KeyError):
         parser.exit(1, "auto start environment invalid\n")
+    if not args.launch_only:
+        # Approved Apps retries: record the usage wait (reason, AI, reset, next resume) in the mission and
+        # tell the owner once when no automatic resume follows (weekly 85%+, approval ended first).
+        try:
+            retry_wait.reconcile(state, args.control_dir, buttons.load(state / "phase3-limits/snapshot.json"),
+                                 time.time(), values.get("APPS_RETRY_ALERT_SCRIPT"))
+        except (ValueError, TypeError, KeyError, OSError, subprocess.SubprocessError):
+            print("Apps quota reconciliation deferred", file=sys.stderr)
     button_failed = False
     if not args.launch_only:
         # The pause only affects new automatic launches.
