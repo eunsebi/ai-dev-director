@@ -11,7 +11,7 @@ import json
 import os
 import sys
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -240,6 +240,14 @@ class MissionRunner:
                 orch.config["apps_mac_transfer"] = apps_flow.mac_transfer(app)
                 if orch.config["apps_mac_transfer"]:
                     orch.config["apps_mac_transfer"]["mission"] = mission["mission_id"]
+        retry = bool(app and mission.get("approved_retry"))
+        if retry:
+            from core import apps_retry
+            from core.subscription_limits import external_apps_snapshot
+            reason = apps_retry.hold(mission, orch.config.get("apps_mac_transfer"), external_apps_snapshot(),
+                                     datetime.now(timezone.utc).timestamp())
+            if reason:
+                return self._finish(mission, "BLOCKED", blocked=reason)
         knobs = autopilot.profile_overrides(orch.config, mission.get("profile"))
         if knobs:                                              # the profile's budgets apply to every run of this mission
             orch.config.setdefault("autonomy", {}).update({k: v for k, v in knobs.items() if k != "max_steps"})
@@ -333,6 +341,8 @@ class MissionRunner:
                         run_id=step.get("run_id"))
             return self._finish(mission, "BLOCKED", blocked=f"USAGE_LIMIT: {limit} (한도가 풀리면 「이어서 진행」)")
 
+        if retry and apps_retry.exhausted(mission):
+            return self._finish(mission, "INCOMPLETE", blocked="재개 후 연속 실패 상한 도달")
         paused = self._limit_guard(orch, mission, "다음 단계 계획")
         if paused:
             return paused
@@ -360,6 +370,9 @@ class MissionRunner:
         if status != "CONTINUE":
             return self._finish(mission, "INCOMPLETE", summary=plan.get("summary", ""),
                                 blocked=f"HEAD could not plan the next step: {plan.get('reason', '')}")
+        if retry and len(mission["steps"]) >= total and apps_retry.extend(mission):
+            total = mission["max_steps"]
+            self.store.save(mission)
         if len(mission["steps"]) >= total:
             return self._finish(mission, "INCOMPLETE", summary=plan.get("summary", ""),
                                 blocked=f"step budget ({total}) used; next step was: {plan['order'].get('goal', '')}")
