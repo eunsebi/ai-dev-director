@@ -19,6 +19,39 @@ from core import autopilot
 from core.state_machine import State, TERMINAL_STATES
 from schemas.order import OrderSchema
 
+def _release_plan_inputs(head, history, context, where):
+    """Keep recent evidence intact when an Apps history would be cut mid-JSON."""
+    import copy
+    import hashlib
+    from agents.claude_head import ClaudeHead
+    from core import apps_release
+
+    if len(json.dumps(history, ensure_ascii=False, default=str)) <= 32000:
+        return head, history, context
+    if isinstance(head, ClaudeHead):
+        head = copy.copy(head)
+        # --print --output-format json can stay silent until exit. Keep the hard deadline.
+        head.no_progress_timeout = head.timeout
+    compact = []
+    for item in history[:-2]:
+        result = item.get('result') or {}
+        compact.append({'step': item['step'], 'goal': str(item.get('goal'))[:140],
+                        'result': {k: result.get(k) for k in ('final_state', 'tests', 'review_verdict')}})
+    history = compact + history[-2:]
+    while len(history) > 1 and len(json.dumps(history, ensure_ascii=False, default=str)) > 32000:
+        history.pop(0)
+    evidence = {'release_requirements': apps_release.INSTRUCTIONS,
+                'planning_note': 'Use the latest evidence. Include Director measurements in ORDER.context. '
+                'Do not ask the text Builder to run commands. Cover missing release tests with real behaviors '
+                'including verified exclusions for out-of-scope capabilities. Do not add unrequested features.'}
+    root = Path(where).resolve()
+    icon = root / 'Sources/InstallApp/Assets.xcassets/AppIcon.appiconset/AppIcon.png'
+    if icon.resolve() == icon and icon.is_file() and icon.stat().st_size <= 5242880:
+        data = icon.read_bytes()
+        evidence['director_icon'] = {'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data)}
+    return head, history, {**evidence, **context}
+
+
 END_STATES = {"DONE", "BLOCKED", "INCOMPLETE", "FAILED"}
 
 
@@ -437,7 +470,12 @@ class MissionRunner:
         for attempt in range(4):
             tried.add(orch._get_agent_domain(orch.head))
             try:
-                plan = orch.head.plan_next(mission["goal"], history, context, cwd=where) or {}
+                planner, steps, inputs = orch.head, history, context
+                if orch.config.get("apps_mission"):
+                    from core import apps_release
+                    if apps_release.commercial(mission["goal"]):
+                        planner, steps, inputs = _release_plan_inputs(planner, steps, inputs, where)
+                plan = planner.plan_next(mission["goal"], steps, inputs, cwd=where) or {}
                 status = str(plan.get("status", "")).upper()
                 if status == "CONTINUE":
                     order = OrderSchema(**(plan.get("order") or {}))
