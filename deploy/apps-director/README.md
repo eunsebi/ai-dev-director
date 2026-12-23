@@ -111,14 +111,25 @@ made this decision on this exact text. Add both entries to `apps` in the local r
   "root": "/absolute/path/to/an/existing/apps/folder",
   "orca": "/Applications/Orca.app/Contents/Resources/bin/orca",
   "limits_tool": "/absolute/path/to/read-apps-limits",
-  "timeout": 900
+  "timeout": 900,
+  "models": {"claude": {"model": "sonnet", "effort": "medium"}}
 }
 ```
 
-`root` holds one folder per app and must not be the home folder itself. The receiver must run in the desktop
+`models` is optional. `root` holds one folder per app and must not be the home folder itself. The receiver must run in the desktop
 login session of the account that uses Orca. Signed install files need the existing `APPS_IOS_DEVELOPMENT_TEAM`.
 When the Mac sleeps, Orca closes or a worker disappears, the next run continues the saved step. A new worker
 starts only after the old one is known to be gone. Remove the two entries to stop pickups.
+
+Workers run through `core/apps_worker.py`, a one-shot wrapper inside an Orca terminal, never through `orca agent
+launch` (which turns permission checks off). Claude and Codex can write only to the app folder and temporary
+files, have no network and cannot commit or push. Antigravity gets no write access and only reviews. The receiver
+inspects the changed files and commits them under the name of the AI that made them. The final signed build is
+the only step that runs outside this limit. When a worker ends, the wrapper wakes the scheduled receiver.
+
+The owner can pause a run on the site. The Mac asks `POST /v1/mac-test/paused` on every run and stops the worker
+between two commands. The progress board needs `--activity-conf` on the NAS mailbox command; it sends a snapshot
+only when the content changed and the Mac retries a refused one. Deploy the site before this version.
 
 The company opts in with `COMPANY_APPS_MAC=1` next to its existing `COMPANY_MAC_*` values. The Director starts
 these apps only as a reserve: `COMPANY_APPS_ENGINE=director` on the company side and a `director-reserve-on`

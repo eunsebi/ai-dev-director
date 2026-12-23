@@ -34,8 +34,9 @@ START = datetime(2026, 12, 24, 1, tzinfo=timezone.utc)
 PNG = b"\x89PNG\r\n\x1a\n" + struct.pack(">I4sII", 13, b"IHDR", 1024, 1024) + b"\0" * 9
 SCREENS = [PNG + b"one", PNG + b"two"]
 PACK = json.dumps({"app": "물준날", "rules": {"색": {"강조": "#1F8A5B"}}}, ensure_ascii=False).encode()
+PLAN = "기획".encode()
 DESIGN = ("물준날 iPhone 앱 만들어줘.\n앱 이름: 물준날\n화면: 오늘|할 일|날짜|물 줬어요|설정\n화면: 설정|알림|처리방침|바꾸기|오늘\n"
-          f"디자인 규칙 SHA256: {digest(PACK)}\n기획 확정: 초기 시안\n목업 SHA256: " + " ".join(digest(s) for s in SCREENS))
+          f"디자인 규칙 SHA256: {digest(PACK)}\n기획서 SHA256: {digest(PLAN)}\n기획 확정: 초기 시안\n목업 SHA256: " + " ".join(digest(s) for s in SCREENS))
 MEMO = "글자를 크게 해 줘"
 
 
@@ -43,7 +44,7 @@ class Server:
     """The approval server: Mac-use decisions and the owner's recorded decisions."""
 
     def __init__(self):
-        self.mac, self.decisions, self.requests = "wait", {}, {}
+        self.mac, self.decisions, self.requests, self.paused = "wait", {}, {}, False
 
     def decide(self, approval, text, decision, memo=""):
         self.decisions[(approval, digest(text.encode()), decision)] = digest(memo.encode())
@@ -52,6 +53,8 @@ class Server:
         if action == "evidence":
             memo = self.decisions.get((body["approval"], body["sha256"], body["decision"]))
             return {"confirmed": memo is not None, "approval": body["approval"], "memo_sha256": memo}
+        if action == "paused":
+            return {"paused": self.paused}
         if body.get("sourceApproval"):
             return {"sourceApproval": 1}
         if action == "request":
@@ -65,7 +68,7 @@ class Orca:
     """Behaves like the Orca CLI wrapper, with workers the test plays itself."""
 
     def __init__(self):
-        self.up, self.jobs, self.live, self.added, self.answer = True, [], {}, [], None
+        self.up, self.jobs, self.live, self.added, self.notes, self.halted = True, [], {}, [], {}, []
 
     def available(self):
         return self.up
@@ -80,14 +83,23 @@ class Orca:
     def remove(self, path):
         subprocess.run(["git", "worktree", "remove", "--force", str(path)], cwd=Path(path).parents[1] / "sample", check=True)
 
-    def sessions(self, path):
-        return self.answer if self.answer is not None else [s for p, s in self.live.items() if p == str(path)]
+    def working(self, path):
+        return self.live.get(str(path)) == "working"
+
+    def ended(self, path, nonce):
+        return self.notes.get(nonce)
+
+    def halt(self, path, nonce):
+        self.halted.append(str(path))
+        self.notes[nonce] = {"code": 143, "stopped": True}
+        self.live.pop(str(path))
 
     def stop(self, path):
         self.live.pop(str(path), None)
 
-    def launch(self, agent, path, prompt):
-        assert str(path) not in self.live, "two workers in one folder"
+    def launch(self, agent, path, prompt, nonce, signal, title):
+        assert not self.working(path), "two workers in one folder"
+        assert str(signal) in prompt and nonce in signal.name
         self.jobs.append((agent, Path(path), prompt))
         self.live[str(path)] = "working"
 
@@ -142,7 +154,7 @@ class World:
         order = {"app": app, "name": "물준날", "bundle": bundle, "kind": "new", "approval": "A-20261224-001",
                  "approval_sha256": digest(DESIGN.encode()), "design_approval": "A-20261224-001",
                  "design_sha256": digest(DESIGN.encode()), "memo": "", "round": 0, **(order or {})}
-        content = {"order.json": json.dumps(order, ensure_ascii=False).encode(), "approval.md": DESIGN.encode(), "plan.md": "기획".encode(),
+        content = {"order.json": json.dumps(order, ensure_ascii=False).encode(), "approval.md": DESIGN.encode(), "plan.md": PLAN,
                    "design.json": PACK, "screens/01.png": SCREENS[0], "screens/icon.png": SCREENS[1], **files}
         return work_tick.handle({"action": "publish", "kind": work.DEVELOP, "bundle": bundle, "app": app, "name": "물준날",
                                  "files": {name: base64.b64encode(body).decode() for name, body in content.items()}},
@@ -187,11 +199,6 @@ class World:
             icon.write_bytes(PNG)
             (path / "Sources/InstallApp/PrivacyInfo.xcprivacy").write_text("ok")
             (path / "Sources/InstallApp/App.swift").write_text('let names = ["오늘", "설정"]\n')
-            branch = "work"
-            for name in re.findall(r"합친다: (.+?)\. 충돌", prompt):
-                subprocess.run(["git", "merge", "-q", "--no-edit", *name.split(", ")], cwd=path, check=False)
-            subprocess.run(["git", "add", "-A"], cwd=path, check=True)
-            subprocess.run(["git", "commit", "-qm", branch], cwd=path, check=True)
         if "작업을 나눈다" in prompt:
             result.setdefault("features", [{"id": "records", "title": "기록 저장", "work": "기록 화면과 시험"}, {"id": "settings", "title": "설정 화면", "work": "설정과 결제"}])
         if "만들지 않은 검토자" in prompt:
@@ -281,7 +288,7 @@ def test_mac_off_orca_closed_or_a_dead_worker_never_starts_a_second_worker(world
     world.orca.up = False
     world.step(600)
     assert len(world.orca.jobs) == 1 and "Orca가 꺼져" in world.status()["detail"]
-    world.orca.up, world.orca.answer = True, None
+    world.orca.up = True
     # Orca came back but its workers are gone: the same step goes on with one new worker.
     world.orca.live.clear()
     world.step()
@@ -481,12 +488,13 @@ def test_an_unrelated_folder_is_never_touched(world):
 @pytest.mark.parametrize("tool,value,ok", [
     ("Write", {"file_path": "Sources/A.swift"}, True), ("Write", {"file_path": "../other/A.swift"}, False),
     ("Edit", {"file_path": "/etc/hosts"}, False), ("Bash", {"command": "swift test && git commit -m a"}, True),
-    ("Bash", {"command": "git push origin main"}, False), ("Bash", {"command": "rm -rf ~/x"}, False), ("Read", {"file_path": "/x"}, True)])
+    ("Bash", {"command": "git push origin main"}, False), ("Bash", {"command": "rm -rf ~/x"}, False), ("Read", {"file_path": "/x"}, False),
+    ("Write", {"file_path": ".git/hooks/x"}, False), ("Grep", {"pattern": "a"}, True), ("Glob", {"pattern": "../*"}, False)])
 def test_the_worker_fence(tmp_path, tool, value, ok):
     done = subprocess.run([sys.executable, str(ROOT / "core/apps_guard.py"), str(tmp_path)], text=True, capture_output=True,
                           input=json.dumps({"tool_name": tool, "tool_input": value}))
     assert (done.returncode == 0) is ok
-    assert apps_guard.problem(tmp_path.resolve(), "Write", {}) in ("", "앱 폴더 밖의 파일은 고칠 수 없습니다")
+    assert apps_guard.problem(tmp_path.resolve(), "Write", {}) in ("", "앱 폴더 밖의 파일은 다룰 수 없습니다")
 
 
 def test_design_capture_reaches_the_nas_and_unsafe_pages_do_not(world, monkeypatch):
@@ -538,3 +546,181 @@ def test_requests_expire_only_before_the_mac_starts(world):
     path = world.nas / f"{work.DEVELOP}-A-20261224-001.json"
     write_json(path, dict(read_json(path), expiresAt=(START - timedelta(minutes=1)).isoformat()))
     assert world.status()["state"] == "expired"
+
+
+def test_taking_turns_between_test_and_review_failures_ends_in_an_exception(world):
+    """Reported 2026-12-24: every switch between two kinds of problem started the count again."""
+    world.server.mac = "run"
+    world.publish()
+    world.run(until=lambda: phase(world) == "review")
+    for turn in range(40):
+        world.step()
+        if world.status()["state"] == "blocked":
+            break
+        for agent, path, prompt in world.orca.jobs[world.played:]:
+            if "만들지 않은 검토자" in prompt:
+                world.play(agent, path, prompt, verdict="fail", findings=[f"A.swift:{turn} 문제"])
+                world.tools.broken = [[], ["testSaveShowsOnScreen"]] if turn % 2 else [["testSaveShowsOnScreen"]]
+            else:
+                world.play(agent, path, prompt)
+        world.played = len(world.orca.jobs)
+    fixes = [job for job in world.orca.jobs if "문제를 고친다" in job[2]]
+    assert world.status()["state"] == "blocked" and len(fixes) <= apps_orca.FIXES
+    assert "완료한 곳: 작업 분할, 뼈대" in world.status()["problem"] and "고친 횟수" in world.status()["problem"]
+
+
+def test_many_different_problems_still_stop_at_the_limit_of_repairs(world, monkeypatch):
+    monkeypatch.setattr(apps_orca, "FIXES", 2)
+    world.tools.broken = [["testSaveShowsOnScreen"]] * 9
+    world.server.mac = "run"
+    world.publish()
+    world.run(until=lambda: world.status()["state"] == "blocked")
+    assert "2번 고쳐도 문제가 남음" in world.status()["problem"]
+
+
+def test_each_commit_belongs_to_the_ai_that_made_it(world):
+    """Reported 2026-12-24: work continued by another AI was credited to the last one, who could then review itself."""
+    world.server.mac = "run"
+    world.publish()
+    world.step()
+    world.finish()
+    world.step()
+    for _ in range(2):  # Claude writes something, then fails twice; Codex finishes.
+        world.finish(status="blocked", summary="막힘")
+        world.step()
+    assert world.orca.jobs[-1][0] == "codex"
+    world.finish()
+    (world.root / "sample/late.swift").write_text("// codex\n")
+    world.step()
+    commits = read_json(world.state / "apps-dev/sample.json")["commits"]
+    assert [row["agent"] for row in commits] == ["claude", "claude", "codex"] and commits[1]["to"] == commits[2]["from"]
+    names = apps_orca.git(world.root / "sample", "log", "--format=%s", "-3").splitlines()
+    assert names == ["skeleton · Codex", "skeleton · Claude", "skeleton · Claude"]
+
+
+def test_a_worker_cannot_change_the_approved_documents_or_leave_links(world):
+    world.server.mac = "run"
+    world.publish()
+    world.step()
+    world.finish()
+    world.step()
+    folder = world.root / "sample"
+    (folder / "docs/approval.md").write_text("바뀐 명세")
+    (folder / "docs/screens/99.png").write_bytes(PNG)
+    (folder / "outside").symlink_to("/etc/hosts")
+    world.finish()
+    world.step()
+    row = read_json(world.state / "apps-dev/sample.json")["tasks"]["skeleton"]
+    assert "result" not in row and "바로가기" in row["reason"] and not (folder / "outside").is_symlink()
+    assert (folder / "docs/approval.md").read_text() == DESIGN and not (folder / "docs/screens/99.png").exists()
+
+
+def test_a_conflict_is_solved_by_a_worker_and_committed_by_the_program(world):
+    world.server.mac = "run"
+    world.publish()
+    world.run(until=lambda: phase(world) == "features" and len(world.orca.live) == 2 and len([j for j in world.orca.jobs if "만 완성한다" in j[2]]) == 2)
+    for agent, path, prompt in world.orca.jobs[-2:]:
+        (path / "Shared.swift").write_text(f"// {path.name}\n")
+        world.play(agent, path, prompt)
+    world.played = len(world.orca.jobs)
+    world.step()
+    folder = world.root / "sample"
+    assert "충돌" in world.orca.jobs[-1][2] and "<<<<<<<" in (folder / "Shared.swift").read_text()
+    world.finish()
+    world.step()  # markers are still there: refused, not committed
+    assert "충돌 표시가 남음" in json.dumps(read_json(world.state / "apps-dev/sample.json")["tasks"], ensure_ascii=False)
+    (folder / "Shared.swift").write_text("// both\n")
+    for path in (folder / "Sources").rglob("*.swift"):
+        path.write_text('let names = ["오늘", "설정"]\n')
+    world.finish()
+    world.step()
+    assert phase(world) == "review" and apps_orca.git(folder, "log", "--merges", "--format=%s")
+
+
+def test_the_owner_can_stop_and_start_again(world):
+    world.server.mac = "run"
+    world.publish()
+    world.step()
+    world.finish()
+    world.step()
+    world.server.paused = True
+    (world.root / "sample/half.swift").write_text("// half\n")
+    world.step()
+    assert world.orca.halted == [str(world.root / "sample")] and "멈추는 중" in world.status()["detail"]
+    world.step()
+    status = world.status()
+    assert (status["state"], status["paused"]) == ("held", True) and "다시 시작" in status["todo"]
+    jobs = len(world.orca.jobs)
+    world.step(60 * 24 * 9)  # a stopped run never expires and never starts by itself
+    assert world.status()["state"] == "held" and len(world.orca.jobs) == jobs
+    world.server.paused = False
+    world.step()
+    row = read_json(world.state / "apps-dev/sample.json")["tasks"]["skeleton"]
+    assert len(world.orca.jobs) == jobs + 1 and row["restarts"] == 0 and "git log" in world.orca.jobs[-1][2]
+    assert apps_orca.git(world.root / "sample", "show", "--format=", "--name-only", "HEAD") == "half.swift"
+
+
+def test_a_refusal_never_turns_into_a_new_request(world):
+    """Reported 2026-12-24: after seven days a refused request came back and was accepted automatically."""
+    world.publish()
+    world.server.mac = "hold"
+    world.step()
+    before = world.status()
+    world.now += timedelta(days=9)
+    assert world.status()["state"] == "held"
+    manifest = work.publish(world.mailbox, world.nas, world.trial, work.DEVELOP, "sample", "물준날", "A-20261224-001",
+                            _files(world, before["request"]), world.now)
+    assert manifest["request"] == before["request"]
+
+
+def _files(world, request):
+    import io
+    import zipfile
+    with zipfile.ZipFile(io.BytesIO((world.mailbox / request / "source.zip").read_bytes())) as archive:
+        return {name: archive.read(name) for name in archive.namelist()}
+
+
+def test_a_changed_plan_is_refused(world):
+    """Reported 2026-12-24: plan.md was not covered by any fingerprint."""
+    world.server.mac = "run"
+    world.publish(**{"plan.md": "몰래 바꾼 기획".encode()})
+    world.step()
+    assert not world.orca.jobs and not (world.root / "sample").exists()
+
+
+def test_the_board_gets_one_short_message_per_change_and_a_refusal_is_repeated(world, monkeypatch):
+    sent, refuse = [], [True]
+
+    def send(config, kind, stamp, data, timeout=1):
+        if refuse and refuse.pop():
+            raise OSError("429")
+        sent.append((kind, data))
+    monkeypatch.setattr(mac_test, "send_snapshot", send)
+    monkeypatch.setattr(apps_orca.Run, "sleep", staticmethod(lambda seconds: None))
+    world.call = lambda message: mac_test.mailbox_call(world.mailbox, json.loads(json.dumps(message)), "ops.env")
+    world.server.mac = "run"
+    world.publish()
+    world.step()
+    assert len(sent) == 1 and sent[0][0] == "apps_progress"  # refused once, then repeated in the same run
+    row, = sent[0][1]["apps"]
+    assert (row["app"], row["name"], row["index"], row["total"], row["agent"], row["next"]) == ("sample", "물준날", 1, 8, "Claude", "뼈대")
+    world.step()
+    world.step()
+    count = len(sent)
+    world.step()
+    assert len(sent) == count <= 2  # nothing changed: nothing is sent
+    world.finish()
+    world.step()
+    assert sent[-1][1]["apps"][0]["done"] == ["작업 분할"] and sent[-1][1]["apps"][0]["index"] == 2
+
+
+def test_the_real_wrapper_never_uses_the_permission_free_launch(tmp_path):
+    fake = tmp_path / "orca"
+    fake.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\" > " + str(tmp_path / "args") + "\necho '{\"ok\": true, \"result\": {}}'\n")
+    fake.chmod(0o755)
+    orca = apps_orca.Orca(fake, tmp_path, {"codex": {"model": "light", "effort": "low"}})
+    orca.launch("codex", tmp_path, "글", "abc", tmp_path / "s.json", "제목")
+    args = (tmp_path / "args").read_text()
+    assert args.startswith("terminal\ncreate") and "apps_worker.py" in args and "글" not in args
+    job = read_json(orca.file(tmp_path, "job"))
+    assert (job["model"], job["agent"]) == ("light", "codex") and not orca.working(tmp_path) and orca.ended(tmp_path, "abc") is None

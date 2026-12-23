@@ -33,7 +33,8 @@ NAME = re.compile(r"[^·\r\n<>|]{1,20}")
 APPROVAL = re.compile(r"A-\d{8}-\d{3}")
 STATES = ("waiting", "working", "limit", "blocked", "held")
 RESULTS = ("passed", "failed", "expired", "consumed")
-PROGRESS_KEYS = {"state", "step", "detail", "updated", "percent", "limits", "problem"}
+PROGRESS_KEYS = {"state", "step", "detail", "updated", "percent", "limits", "problem", "index", "total", "agent", "since", "done", "next", "action", "todo", "paused"}
+TEXTS = {"step": 40, "detail": 300, "problem": 600, "agent": 40, "next": 60, "action": 200, "todo": 200}
 
 
 def summary(kind, app, name):
@@ -94,17 +95,22 @@ def expired(mailbox, manifest, now):
     result = directory / "result.json"
     if result.exists():
         return read_json(result).get("status") == "expired"
-    # Once the Mac has started, the server approval was used and the bundle has no deadline.
-    started = (directory / "progress.json").exists() and "percent" in read_json(directory / "progress.json")
-    return not started and now >= datetime.fromisoformat(manifest["expiresAt"])
+    # Once the Mac has started, the server approval was used and the bundle has no deadline. A refusal has none
+    # either: the server keeps it until the owner presses resume, and a new request could be auto-accepted.
+    row = read_json(directory / "progress.json") if (directory / "progress.json").exists() else {}
+    return "percent" not in row and row.get("state") != "held" and now >= datetime.fromisoformat(manifest["expiresAt"])
 
 
 def clean_progress(row):
     """Only short, typed fields leave the Mac. The company checks them again before showing them."""
     if (not isinstance(row, dict) or not {"state", "step", "updated"} <= row.keys() <= PROGRESS_KEYS or row["state"] not in STATES
             or datetime.fromisoformat(row["updated"]).tzinfo is None
-            or any(not isinstance(row.get(k, ""), str) or len(row.get(k, "")) > n for k, n in (("step", 40), ("detail", 300), ("problem", 600)))
-            or type(row.get("percent", 0)) is not int or not 0 <= row.get("percent", 0) <= 100):
+            or any(not isinstance(row.get(k, ""), str) or len(row.get(k, "")) > n for k, n in TEXTS.items())
+            or any(type(row.get(k, 0)) is not int or not 0 <= row.get(k, 0) <= 100 for k in ("percent", "index", "total"))
+            or row.get("index", 0) > row.get("total", 0) or type(row.get("paused", False)) is not bool
+            or "since" in row and datetime.fromisoformat(row["since"]).tzinfo is None
+            or not isinstance(row.get("done", []), list) or len(row.get("done", [])) > 16
+            or any(not isinstance(item, str) or not 0 < len(item) <= 60 for item in row.get("done", []))):
         raise ValueError("invalid Apps work progress")
     limits = row.get("limits", [])
     if (not isinstance(limits, list) or len(limits) > 3 or any(
@@ -216,3 +222,17 @@ def control(mailbox, state, bundle, orders):
     path = mailbox / request_id(manifest["request"]) / "control.json"
     if not path.exists() or read_json(path) != orders:
         write_json(path, orders)
+
+
+def board(mailbox):
+    """Every unfinished development bundle, for the live board. Only the typed progress leaves the NAS."""
+    rows = []
+    for path in sorted(mailbox.glob("*/progress.json")):
+        directory = path.parent
+        if (directory / "result.json").exists() or (directory / "superseded").exists():
+            continue
+        manifest = read_json(directory / "request.json")
+        if manifest["app"] == DEVELOP:
+            rows.append({"app": manifest["target"], "name": manifest["changeSummary"].split(" · ")[1], "bundle": manifest["bundle"],
+                         "request": manifest["request"], **clean_progress(read_json(path))})
+    return rows[:8]

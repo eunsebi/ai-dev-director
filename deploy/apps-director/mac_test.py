@@ -18,11 +18,11 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from core.apps_mac_exchange import (
-    APP, BUILD_OR_RUN_ERROR, MAX_MESSAGE, SHA, extract, failure_names, read_json, request_id, validate_result,
+    APP, BUILD_OR_RUN_ERROR, MAX_MESSAGE, SHA, digest, extract, failure_names, read_json, request_id, validate_result,
     write_json,
 )
 from core.apps_mac_runner import TrialRunner
-from core.apps_work import STAGES as APPS_WORK, clean_progress
+from core.apps_work import STAGES as APPS_WORK, board, clean_progress
 from core.apps_ios_install import KIND as IOS_INSTALL_BUILD, check_manifest as check_install_manifest
 from core import apps_mac_setup
 from core.company_mac_jobs import ARTIFACT_MAX, CAPTURE, JOBS, RENDER, artifact, summary as company_summary
@@ -88,17 +88,36 @@ def live_mission(root, manifest):
 
 
 def publish_activity(config, row):
+    send_snapshot(config, "apps_mac_activity", row["updated_at"], {"run": row})
+
+
+def publish_progress(config, root):
+    """Send the board only when it changed. False means the site refused it and the Mac should ask again."""
+    rows = board(root)
+    shown = json.dumps([{key: value for key, value in row.items() if key != "updated"} for row in rows], ensure_ascii=False, sort_keys=True)
+    sha, sent = digest(shown.encode()), root / "board-sent.json"
+    with (root / "board.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if sent.exists() and read_json(sent).get("sha256") == sha:
+            return True
+        try:
+            send_snapshot(config, "apps_progress", time.time(), {"apps": rows}, timeout=8)
+        except (OSError, ValueError, KeyError):
+            return False
+        write_json(sent, {"sha256": sha})
+    return True
+
+
+def send_snapshot(config, kind, stamp, data, timeout=1):
     from buttons import env_values
 
     env = env_values(config)
     origin = env["PAPERCODE_INGEST_URL"].rstrip("/").removesuffix("/v1")
-    body = dict(kind="apps_mac_activity", source="apps-mac-mailbox",
-                generated_at=datetime.fromtimestamp(row["updated_at"], timezone.utc).isoformat(),
-                data={"run": row})
+    body = dict(kind=kind, source="apps-mac-mailbox", generated_at=datetime.fromtimestamp(stamp, timezone.utc).isoformat(), data=data)
     request = Request(origin + "/v1/ops/snapshot", json.dumps(body).encode(), method="POST",
                       headers={"Content-Type": "application/json",
                                "Authorization": "Bearer " + env["PAPERCODE_OPS_TOKEN"]})
-    with urlopen(request, timeout=1) as response:
+    with urlopen(request, timeout=timeout) as response:
         response.read(4096)
 
 
@@ -126,7 +145,8 @@ def mailbox_call(root, message, activity_config=None):
     if action == "progress":
         write_json(directory / "progress.json", clean_progress(message["progress"]))
         control = directory / "control.json"
-        return {"stored": True, "control": read_json(control) if control.exists() else []}
+        return {"stored": True, "control": read_json(control) if control.exists() else [],
+                "sent": publish_progress(activity_config, root) if activity_config else True}
     if action == "activity":
         from core.apps_mac_activity import clean
         row = clean(message["activity"], manifest)
@@ -157,6 +177,8 @@ def mailbox_call(root, message, activity_config=None):
                 raise ValueError("conflicting result")
             if not path.exists():
                 write_json(path, result)
+        if manifest.get("stage") == APPS_WORK["apps-mac-dev"] and activity_config:
+            publish_progress(activity_config, root)
         if manifest.get("stage") == IOS_INSTALL_BUILD:
             from core.apps_mac_activity import clean
             try:
