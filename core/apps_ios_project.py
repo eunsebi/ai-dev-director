@@ -1,6 +1,8 @@
 """Build a script-free Xcode project around reviewed Swift package sources."""
 
+import json
 import plistlib
+import re
 
 WASTE_APP = "app-bd1e24c03013ac"
 WASTE_SHARED = '''
@@ -40,6 +42,109 @@ import WidgetKit
     }
 }
 '''
+
+
+PLATFORMS = {"ios": "iOS", "macos": "macOS", "watchos": "watchOS", "tvos": "tvOS", "visionos": "visionOS"}
+SETTINGS = {"swift": ("define", "enableUpcomingFeature", "enableExperimentalFeature"), "c": ("define", "headerSearchPath"),
+            "cxx": ("define", "headerSearchPath"), "linker": ("linkedFramework", "linkedLibrary")}
+
+
+def static_package(data):
+    """A `swift package dump-package` answer as a Package.swift with fixed values only. Anything that could run or
+    fetch other code while building (dependency, plugin, macro, binary, compiler flag) is refused, and so is anything unknown."""
+    def word(value, path=False):
+        if (not isinstance(value, str) or not re.fullmatch(r"\w[\w .+=/-]{0,199}|\.", value)
+                or not path and "/" in value or ".." in value.split("/")):
+            raise ValueError("unsupported package value")
+        return json.dumps(value, ensure_ascii=False)
+
+    def words(values, path=False):
+        return "[" + ", ".join(word(value, path) for value in values) + "]"
+
+    def only(row, *names):
+        # Empty values of keys this does not know say nothing. Others could, so they are refused.
+        if any(value not in (None, [], {}) for key, value in row.items() if key not in names):
+            raise ValueError("unsupported package part")
+
+    def when(row):
+        if not row:
+            return ""
+        only(row, "platformNames", "config")
+        parts = ["platforms: [" + ", ".join("." + PLATFORMS[name] for name in row["platformNames"]) + "]"] if row.get("platformNames") else []
+        if row.get("config"):
+            parts.append("configuration: ." + {"debug": "debug", "release": "release"}[row["config"]])
+        return f", .when({', '.join(parts)})" if parts else ""
+
+    def dependency(row):
+        (kind, (name, condition)), = row.items()
+        if kind not in ("byName", "target"):
+            raise ValueError("outside package dependency")
+        inner = when(condition)
+        return f".{kind}(name: {word(name)}{', condition: ' + inner[2:] if inner else ''})"
+
+    def resource(row):
+        only(row, "path", "rule", "localization")
+        (rule, detail), = row["rule"].items()
+        if rule not in ("process", "copy") or detail:
+            raise ValueError("unsupported package resource")
+        return f".{rule}({word(row['path'], True)})"
+
+    def setting(row):
+        only(row, "tool", "kind", "condition")
+        (kind, value), = row["kind"].items()
+        if row["tool"] == "swift" and kind == "swiftLanguageMode":
+            return f".swiftLanguageMode(.version({word(value['_0'])}){when(row.get('condition'))})"
+        if row["tool"] == "swift" and kind == "defaultIsolation" and value == {"_0": "MainActor"}:
+            return f".defaultIsolation(MainActor.self{when(row.get('condition'))})"
+        if kind not in SETTINGS[row["tool"]]:
+            raise ValueError("unsupported package setting")
+        return f".{kind}({word(value['_0'], kind == 'headerSearchPath')}{when(row.get('condition'))})"
+
+    only(data, "name", "defaultLocalization", "platforms", "products", "targets", "swiftLanguageVersions", "toolsVersion", "packageKind", "traits")
+    if [row for row in data.get("traits") or [] if row.get("name") != "default" or row.get("enabledTraits")]:
+        raise ValueError("unsupported package traits")
+    version = data["toolsVersion"]["_version"]
+    if not re.fullmatch(r"\d{1,2}\.\d{1,2}(\.\d{1,2})?", version):
+        raise ValueError("unsupported tools version")
+    targets, products = [], []
+    for row in data["targets"]:
+        only(row, "name", "type", "dependencies", "path", "exclude", "sources", "resources", "settings", "publicHeadersPath", "packageAccess")
+        if row["type"] not in ("regular", "executable", "test"):
+            raise ValueError("plugin, macro or binary target")
+        if row["type"] == "test":  # the tests already ran, and nothing installed contains them
+            continue
+        groups = {tool: [setting(item) for item in row.get("settings") or [] if item["tool"] == tool] for tool in SETTINGS}
+        if sum(map(len, groups.values())) != len(row.get("settings") or []):
+            raise ValueError("unsupported package setting")
+        parts = [f"name: {word(row['name'])}", "dependencies: [" + ", ".join(map(dependency, row.get("dependencies") or [])) + "]"]
+        parts += [f"path: {word(row['path'], True)}"] if row.get("path") else []
+        parts += [f"exclude: {words(row['exclude'], True)}"] if row.get("exclude") else []
+        parts += [f"sources: {words(row['sources'], True)}"] if row.get("sources") else []
+        parts += ["resources: [" + ", ".join(map(resource, row["resources"])) + "]"] if row.get("resources") else []
+        parts += [f"publicHeadersPath: {word(row['publicHeadersPath'], True)}"] if row.get("publicHeadersPath") else []
+        parts += [f"{name}: [{', '.join(groups[tool])}]" for tool, name in (("c", "cSettings"), ("cxx", "cxxSettings"), ("swift", "swiftSettings"), ("linker", "linkerSettings")) if groups[tool]]
+        targets.append(f".{'executableTarget' if row['type'] == 'executable' else 'target'}({', '.join(parts)})")
+    for row in data["products"]:
+        only(row, "name", "type", "targets")
+        (kind, detail), = row["type"].items()
+        if kind == "library":
+            style = {"automatic": "", "static": "type: .static, ", "dynamic": "type: .dynamic, "}[detail[0]]
+            products.append(f".library(name: {word(row['name'])}, {style}targets: {words(row['targets'])})")
+        elif kind == "executable":
+            products.append(f".executable(name: {word(row['name'])}, targets: {words(row['targets'])})")
+        else:
+            raise ValueError("unsupported package product")
+    head = [f"name: {word(data['name'])}"]
+    head += [f"defaultLocalization: {word(data['defaultLocalization'])}"] if data.get("defaultLocalization") else []
+    if data.get("platforms"):
+        for row in data["platforms"]:
+            only(row, "platformName", "version")
+        head.append("platforms: [" + ", ".join(f".{PLATFORMS[row['platformName']]}({word(row['version'])})" for row in data["platforms"]) + "]")
+    head += ["products: [\n        " + ",\n        ".join(products) + "\n    ]", "targets: [\n        " + ",\n        ".join(targets) + "\n    ]"]
+    if data.get("swiftLanguageVersions"):
+        label = "swiftLanguageModes" if int(version.split(".")[0]) >= 6 else "swiftLanguageVersions"
+        head.append(f"{label}: [" + ", ".join(f".version({word(item)})" for item in data["swiftLanguageVersions"]) + "]")
+    return f"// swift-tools-version:{version}\nimport PackageDescription\n\nlet package = Package(\n    " + ",\n    ".join(head) + "\n)\n"
 
 
 class Project:

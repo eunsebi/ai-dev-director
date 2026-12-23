@@ -124,8 +124,10 @@ starts only after the old one is known to be gone. Remove the two entries to sto
 Workers run through `core/apps_worker.py`, a one-shot wrapper inside an Orca terminal, never through `orca agent
 launch` (which turns permission checks off). Claude and Codex can write only to the app folder and temporary
 files, have no network and cannot commit or push. Antigravity gets no write access and only reviews. The receiver
-inspects the changed files and commits them under the name of the AI that made them. The final signed build is
-the only step that runs outside this limit. When a worker ends, the wrapper wakes the scheduled receiver.
+inspects the changed files and commits them under the name of the AI that made them. The tests run with
+the same limits, also the ones inside the install build. Only xcodebuild, the signature checks and packing run outside.
+xcodebuild gets a rewritten `Package.swift` with fixed values; dependencies, plugins, macros, binaries and unsafe flags
+are refused. When a worker ends, the wrapper wakes the scheduled receiver.
 
 The owner can pause a run on the site. The Mac asks `POST /v1/mac-test/paused` on every run and stops the worker
 between two commands. The progress board needs `--activity-conf` on the NAS mailbox command; it sends a snapshot

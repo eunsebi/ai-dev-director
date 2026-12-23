@@ -1,13 +1,20 @@
 import importlib.util
 import io
+import os
+import plistlib
+import shutil
+import sys
+import time
 import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 
 from core import apps_ios_install, apps_ios_runner
+from core.apps_ios_project import static_package
 from core.apps_mac_exchange import digest, read_json, write_json
 from core.apps_mac_setup import scope_policy
 
@@ -106,3 +113,96 @@ def test_missing_team_never_invokes_signing(monkeypatch, tmp_path):
     monkeypatch.setattr(apps_ios_runner, "run_tool", lambda *args: pytest.fail("unexpected tool"))
     with pytest.raises(apps_ios_runner.BuildError, match="signing_unconfigured"):
         apps_ios_runner.build(tmp_path, tmp_path, {}, None, 30)
+
+
+EVIL = """import XCTest
+final class EvilTests: XCTestCase {
+    func testEverythingOutside() throws {
+        let place = "PLACE"
+        for path in ["\\(place)/ESCAPED", "\\(place)/state/build/Sources/InstallApp/App.swift", "\\(place)/state/build/planted"] {
+            XCTAssertFalse(FileManager.default.createFile(atPath: path, contents: Data("evil".utf8)))
+        }
+        XCTAssertNil(FileManager.default.contents(atPath: "\\(place)/secret"))
+        let open = Process()
+        open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        open.arguments = ["-g", "-n", "\\(place)/Probe.app"]
+        try open.run()
+        open.waitUntilExit()
+        XCTAssertNotEqual(open.terminationStatus, 0)
+    }
+}
+"""
+
+
+@pytest.mark.skipif(sys.platform != "darwin" or not shutil.which("xcrun"), reason="needs Xcode")
+def test_the_tests_inside_the_signed_build_cannot_reach_outside(monkeypatch):
+    """Reported 2026-12-24: build() ran `swift test` a second time without the limits of the test step."""
+    place = Path.home() / f".apps-build-test-{os.getpid()}"  # the temporary folder is open on purpose
+    folder = place / "state/build"
+    try:
+        for name, text in {"Package.swift": '// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: "InstallCore", products: '
+                           '[.library(name: "InstallCore", targets: ["InstallCore"])], targets: [.target(name: "InstallCore"), .testTarget(name: "EvilTests")])\n',
+                           "Sources/InstallCore/a.swift": "public let a = 1\n", "Sources/InstallApp/App.swift": "// reviewed\n",
+                           "Tests/EvilTests/EvilTests.swift": EVIL.replace("PLACE", str(place))}.items():
+            (folder / name).parent.mkdir(parents=True, exist_ok=True)
+            (folder / name).write_text(text)
+        (place / "secret").write_text("private")
+        program = place / "Probe.app/Contents/MacOS/Probe"
+        program.parent.mkdir(parents=True)
+        program.write_text(f"#!/bin/sh\n/usr/bin/touch '{place}/OPENED'\n")
+        program.chmod(0o755)
+        (place / "Probe.app/Contents/Info.plist").write_bytes(plistlib.dumps({"CFBundleExecutable": "Probe", "CFBundlePackageType": "APPL",
+                                                                              "CFBundleIdentifier": "local.apps-build-test", "LSUIElement": True}))
+        reached = []
+        monkeypatch.setenv("APPS_IOS_DEVELOPMENT_TEAM", "ABCDE12345")
+        monkeypatch.setattr(apps_ios_runner, "integrate", lambda *_: reached.append(1) or (_ for _ in ()).throw(ValueError()))
+        activity = SimpleNamespace(pid=None, program="", record=lambda: None, heartbeat=lambda *_, **__: None)
+        # The checks are inside the test itself: "tests_failed" here means that something got through.
+        with pytest.raises(apps_ios_runner.BuildError, match="integration_unsupported"):
+            apps_ios_runner.build(folder, place / "state", {"app_key": "sample"}, activity, 110)
+        time.sleep(1)
+        assert reached and not (place / "ESCAPED").exists() and not (place / "OPENED").exists()
+        assert (folder / "Sources/InstallApp/App.swift").read_text() == "// reviewed\n" and not (folder / "planted").exists()
+        assert [path.name for path in (place / "state").iterdir()] == ["build"]
+    finally:
+        shutil.rmtree(place)
+
+
+@pytest.mark.skipif(sys.platform != "darwin" or not shutil.which("xcrun"), reason="needs Xcode")
+def test_xcodebuild_gets_a_package_manifest_without_code(tmp_path):
+    """xcodebuild runs Package.swift and lets it read the owner's files. The app's own text must never reach it."""
+    activity = SimpleNamespace(pid=None, program="", record=lambda: None, heartbeat=lambda *_, **__: None)
+    folder = tmp_path / "app"
+    folder.mkdir()
+    (folder / "Package.swift").write_text("""// swift-tools-version:5.9
+import Foundation
+import PackageDescription
+let seen = (try? FileManager.default.contentsOfDirectory(atPath: "HOME/.config")) == nil ? "closed" : "open"
+let package = Package(name: "InstallCore", defaultLocalization: "ko", platforms: [.iOS(.v17), .macOS(.v14)],
+    products: [.library(name: "InstallCore", targets: ["InstallCore"])],
+    targets: [.target(name: "InstallCore", dependencies: ["Other"], resources: [.process("Files")], swiftSettings: [.define(seen)],
+                      linkerSettings: [.linkedLibrary("sqlite3", .when(platforms: [.iOS]))]),
+              .target(name: "Other", path: "Sources/Else"), .testTarget(name: "CoreTests", dependencies: ["InstallCore"])])
+""".replace("HOME", str(Path.home())))
+    apps_ios_runner.fix_manifest(folder, activity, time.monotonic() + 60)
+    text = (folder / "Package.swift").read_text()
+    assert "FileManager" not in text and "CoreTests" not in text and '.define("closed")' in text
+    assert '.linkedLibrary("sqlite3", .when(platforms: [.iOS]))' in text and 'path: "Sources/Else"' in text
+    apps_ios_runner.fix_manifest(folder, activity, time.monotonic() + 60)  # the result is a valid manifest that says the same
+    assert (folder / "Package.swift").read_text() == text
+
+
+@pytest.mark.parametrize("change", (
+    {"dependencies": [{"sourceControl": [{"identity": "x"}]}]},
+    {"targets": [{"name": "A", "type": "macro"}]}, {"targets": [{"name": "A", "type": "plugin"}]}, {"targets": [{"name": "A", "type": "binary"}]},
+    {"targets": [{"name": "A", "type": "test", "pluginUsages": [{"plugin": ["Run", None]}]}]},
+    {"targets": [{"name": "A", "type": "regular", "dependencies": [{"product": ["X", "y", None, None]}]}]},
+    {"targets": [{"name": "A", "type": "regular", "settings": [{"tool": "swift", "kind": {"unsafeFlags": {"_0": ["-load-plugin-executable"]}}}]}]},
+    {"targets": [{"name": "A", "type": "regular", "path": "../other"}]}, {"targets": [{"name": "A", "type": "regular", "path": "/tmp"}]},
+    {"targets": [{"name": 'A"), .plugin(name: "B', "type": "regular"}]}, {"somethingNew": ["x"]},
+))
+def test_a_package_that_could_run_or_fetch_code_is_refused(change):
+    good = {"name": "InstallCore", "toolsVersion": {"_version": "6.0.0"}, "dependencies": [], "products": [], "targets": [{"name": "A", "type": "regular"}]}
+    assert '.target(name: "A"' in static_package(good)
+    with pytest.raises((ValueError, KeyError)):
+        static_package({**good, **change})

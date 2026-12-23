@@ -69,6 +69,7 @@ class Orca:
 
     def __init__(self):
         self.up, self.jobs, self.live, self.added, self.notes, self.halted = True, [], {}, [], {}, []
+        self.slow = False  # a closed terminal whose worker has not ended yet
 
     def available(self):
         return self.up
@@ -95,7 +96,8 @@ class Orca:
         self.live.pop(str(path))
 
     def stop(self, path):
-        self.live.pop(str(path), None)
+        if not self.slow:
+            self.live.pop(str(path), None)
 
     def launch(self, agent, path, prompt, nonce, signal, title):
         assert not self.working(path), "two workers in one folder"
@@ -658,6 +660,30 @@ def test_the_owner_can_stop_and_start_again(world):
     row = read_json(world.state / "apps-dev/sample.json")["tasks"]["skeleton"]
     assert len(world.orca.jobs) == jobs + 1 and row["restarts"] == 0 and "git log" in world.orca.jobs[-1][2]
     assert apps_orca.git(world.root / "sample", "show", "--format=", "--name-only", "HEAD") == "half.swift"
+
+
+@pytest.mark.parametrize("late", (False, True))
+def test_nothing_is_committed_before_the_worker_is_gone(world, monkeypatch, late):
+    """Reported 2026-12-24: files changed after the inspection could enter the commit, or the next AI's."""
+    monkeypatch.setattr(apps_orca.Run, "sleep", staticmethod(lambda _: None))
+    world.server.mac = "run"
+    world.publish()
+    world.run(until=lambda: phase(world) == "skeleton" and len(world.orca.jobs) == 2)
+    folder = world.root / "sample"
+    if late:
+        (folder / "half.swift").write_text("// half\n")
+    else:
+        world.play(*world.orca.jobs[-1])
+    world.orca.live[str(folder)], world.orca.slow = "working", True
+    head = apps_orca.git(folder, "rev-parse", "HEAD")
+    world.step(60 * 5 if late else 1)
+    assert "끝나기를 기다리는 중" in world.status()["detail"]
+    assert apps_orca.git(folder, "rev-parse", "HEAD") == head and len(world.orca.jobs) == 2
+    (folder / "last.swift").write_text("// written while ending\n")
+    world.orca.slow = False
+    world.step()
+    commits = read_json(world.state / "apps-dev/sample.json")["commits"]
+    assert commits[-1]["key"] == "skeleton" and "last.swift" in apps_orca.git(folder, "show", "--format=", "--name-only", commits[-1]["to"])
 
 
 def test_a_refusal_never_turns_into_a_new_request(world):

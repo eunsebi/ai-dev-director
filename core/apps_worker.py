@@ -41,6 +41,20 @@ def private():
     return sorted(map(str, [*rows, home / "Library/Keychains", home / "Library/Mobile Documents", home / "Library/Application Support"]))
 
 
+def confined(argv, place):
+    """argv under macOS's own sandbox, for code an AI wrote: writes only in `place` and temporary files, no network,
+    no private files, and no way to have another program do it (`open` starts apps outside the sandbox)."""
+    def paths(kind, rows):
+        return " ".join(f"({kind} {json.dumps(str(row), ensure_ascii=False)})" for row in rows)
+    place, home = Path(place).resolve(), Path.home()
+    closed = [*private(), home / ".claude", home / ".claude.json"]
+    profile = ("(version 1)(allow default)(deny appleevent-send)(deny lsopen)(deny network*)(allow network* (local unix))"
+               f"(deny file-write*)(allow file-write* {paths('subpath', (place, Path(tempfile.gettempdir()).resolve(), '/dev'))})"
+               f"(deny file-read* {paths('subpath', closed)})(allow file-read-metadata {paths('literal', place.parents)})"
+               f"(allow file-read* {paths('subpath', (place,))})")
+    return ["/usr/bin/sandbox-exec", "-p", profile, *argv]
+
+
 def claude(job, binary, scratch):
     """Edits stay in the folder by the guard hook, commands by Claude Code's own OS sandbox. No other settings or MCP servers load.
 
@@ -73,7 +87,7 @@ def antigravity(job, binary, scratch):
     """Its own sandbox does not promise where files are written, so macOS forbids every write but its own data. Review only."""
     home, temp = Path.home().resolve(), Path(tempfile.gettempdir()).resolve()
     places = " ".join(f'(subpath "{path}")' for path in (home / ".gemini", home / "Library/Caches", home / "Library/Logs", temp, temp.parent, "/dev"))
-    profile = f'(version 1)(allow default)(deny file-write*)(allow file-write* {places})'
+    profile = f'(version 1)(allow default)(deny appleevent-send)(deny lsopen)(deny file-write*)(allow file-write* {places})'
     return ["/usr/bin/sandbox-exec", "-p", profile, binary, "--mode", "plan", "--sandbox", "--output-format", "text",
             *(["--model", job["model"]] if job.get("model") else []), "-p", job["prompt"] + ANSWER]
 

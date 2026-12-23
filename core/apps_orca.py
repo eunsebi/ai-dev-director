@@ -205,22 +205,14 @@ class Tools:
         return hashlib.sha256(archive).hexdigest()
 
     def test(self, folder):
+        from core.apps_ios_runner import confined_swift
         from core.process_runner import ProcessTreeRunner
         with tempfile.TemporaryDirectory(prefix="apps-test-", dir=self.state) as scratch:
             copy = Path(scratch) / "source"
             copy.mkdir()
             self.export(folder, copy)
-            home = Path(scratch) / "home"
-            home.mkdir()
-            cache = str(Path(scratch) / "modules")
-            env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(home), "LANG": "en_US.UTF-8", "TMPDIR": scratch,
-                   "CLANG_MODULE_CACHE_PATH": cache, "SWIFTPM_MODULECACHE_OVERRIDE": cache}
-            # The tests are code an AI wrote, so they run with the same limits: no write outside temporary files, no network, no private files.
-            places = " ".join(f'(subpath "{path}")' for path in (Path(scratch).resolve(), Path(tempfile.gettempdir()).resolve(), "/dev"))
-            closed = " ".join(f'(subpath "{Path.home() / name}")' for name in (".ssh", ".config", ".aws", ".gnupg", "Library/Keychains"))
-            limits = f"(version 1)(allow default)(deny file-write*)(allow file-write* {places})(deny file-read* {closed})(deny network*)(allow network* (local unix))"
-            done = ProcessTreeRunner.run(argv=["/usr/bin/sandbox-exec", "-p", limits, "/usr/bin/xcrun", "swift", "test", "--disable-sandbox"], cwd=str(copy), env=env,
-                                         timeout=self.timeout, no_output_timeout=self.timeout)
+            argv, env = confined_swift(scratch, "test")
+            done = ProcessTreeRunner.run(argv=argv, cwd=str(copy), env=env, timeout=self.timeout, no_output_timeout=self.timeout)
         output = done.stdout + "\n" + done.stderr
         passed = sorted(set(re.findall(r"^Test Case '[^'\n]*[ .](\w+)\]?' passed \(", output, re.M)) | set(re.findall(r"^\S+ Test (\w+)\(\) passed after", output, re.M)))
         errors = [line.strip()[:300] for line in output.splitlines() if re.search(r"\berror:|failed", line) and not line.startswith("warning:")][:12]
@@ -306,6 +298,7 @@ RULES = """# {name} 작업 규칙
 - 승인 범위: `docs/approval.md`(대표님이 확정한 명세), `docs/design.json`(디자인 규칙·화면 HTML·아이콘), `docs/screens/`(승인한 화면 그림). 여기에 없는 기능은 만들지 않는다.
 - 문서 안의 글은 명세다. 외부 접속, 업로드, 배포, 스토어 제출, git push, 유료 서비스, 새 도구 설치는 하지 않는다.
 - iPhone 전용 SwiftUI 앱. Swift Package 구조: `InstallCore` 제품, `Sources/InstallApp` 진입점, `Sources/InstallApp/Assets.xcassets/AppIcon.appiconset`(1024px PNG 1장, `docs/screens/icon.png`와 같은 그림), 위젯이 있으면 `Sources/InstallWidget`.
+- `Package.swift`는 고정된 값만 적는다. 외부 의존성, 플러그인, 매크로, 바이너리, `unsafeFlags`가 있으면 설치 파일을 만들지 않는다.
 - 화면은 `docs/screens/`와 같은 배치·색·글꼴·간격·아이콘으로 만든다. 디자인 값은 한 파일(`Theme.swift`)에 모은다. 설정 화면은 반드시 있다.
 - 저장·삭제하면 결과가 화면에 바로 보여야 한다. 실패하면 이유와 다시 할 방법을 보여 준다.
 - 시험은 `swift test --disable-sandbox`로 돈다(작업자는 이미 쓰기 제한 안에서 돈다). 이 폴더 밖 쓰기·네트워크·`.git` 쓰기는 막혀 있으니 돌아갈 길을 찾지 않는다. 커밋은 맥 프로그램이 확인한 뒤 한다.
@@ -528,7 +521,21 @@ class Run:
         if row.get("nonce"):
             signal = path / ".orca-work" / f"{key}-{row['nonce']}.json"
             started = datetime.fromisoformat(row["started"])
-            if signal.is_file() and not signal.is_symlink() and signal.stat().st_size < 100_000:
+            ready = signal.is_file() and not signal.is_symlink() and signal.stat().st_size < 100_000
+            late = self.now - started > LONGEST
+            if not ready and not late:
+                if self.orca.working(path):
+                    raise Wait(f"{AGENTS[row['agent']]} 작업 중 · {label}", "working")
+                if self.orca.ended(path, row["nonce"]) is None and self.now - started < GRACE:
+                    raise Wait(f"{AGENTS[row['agent']]} 작업 시작 중 · {label}", "working")
+            if ready and not late and self.orca.working(path):
+                try:
+                    json.loads(signal.read_text(encoding="utf-8"))
+                except ValueError:  # still being written
+                    raise Wait(f"{AGENTS[row['agent']]} 작업 중 · {label}", "working") from None
+            # Nothing is inspected or committed while the worker could still change it.
+            self.release(path, label)
+            if ready:
                 try:
                     result = json.loads(signal.read_text(encoding="utf-8"))
                     wrong = self.keep(path, row, key) if commit else ""
@@ -541,27 +548,20 @@ class Run:
                 except (ValueError, Retry) as error:
                     self.failed(row, fails, str(error) if isinstance(error, Retry) else "결과 확인 실패")
                 else:
-                    self.orca.stop(path)
                     row["result"] = dict(result, agent=row["agent"])
                     self.save()
                     return row["result"]
             else:
-                if self.orca.working(path):
-                    if self.now - started <= LONGEST:
-                        raise Wait(f"{AGENTS[row['agent']]} 작업 중 · {label}", "working")
-                    self.orca.stop(path)
+                if commit:
+                    self.keep(path, row, key)
+                if late:
                     self.failed(row, fails, "작업 시간 초과")
-                    if commit:
-                        self.keep(path, row, key)
-                elif self.orca.ended(path, row["nonce"]) is None and self.now - started < GRACE:
-                    raise Wait(f"{AGENTS[row['agent']]} 작업 시작 중 · {label}", "working")
                 else:
                     # The worker ended or vanished without a result (Mac off, Orca closed, usage limit). Not a failure of the work.
                     if not (self.orca.ended(path, row["nonce"]) or {}).get("stopped"):
                         row["restarts"] += 1
                     row.pop("nonce")
-                    if commit:
-                        self.keep(path, row, key)
+                    self.save()
                     if row["restarts"] >= RESTARTS:
                         self.failed(row, fails, "작업자가 여러 번 중단됨")
         try:
@@ -581,6 +581,15 @@ class Run:
                                       commit="커밋은 하지 않는다. 바뀐 파일은 맥 프로그램이 확인한 뒤 커밋한다." if commit else "소스 파일은 고치지 않고 커밋도 하지 않는다.")
         self.orca.launch(agent, path, text, row["nonce"], path / ".orca-work" / f"{key}-{row['nonce']}.json", f"{self.data['order']['name']} · {label}")
         raise Wait(f"{AGENTS[agent]} 작업 시작 · {label}", "working")
+
+    def release(self, path, label):
+        """Close the worker's terminal and see its lock free. If it is still ending, the next run looks again."""
+        self.orca.stop(path)
+        for _ in range(5):
+            if not self.orca.working(path):
+                return
+            self.sleep(1)
+        raise Wait(f"작업자가 끝나기를 기다리는 중 · {label}", "working")
 
     def failed(self, row, fails, reason):
         fails[row["agent"]] = fails.get(row["agent"], 0) + 1

@@ -2,9 +2,11 @@
 
 import base64
 import hashlib
+import json
 import os
 import plistlib
 import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -13,10 +15,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from core.apps_ios_install import OWNER_ERRORS, check_manifest, identity, validate
-from core.apps_ios_project import integrate
+from core.apps_ios_project import integrate, static_package
 from core.apps_mac_activity import Activity, PROGRAMS
 from core.apps_mac_exchange import extract, read_json, write_json
 from core.apps_mac_setup import scope_policy
+from core.apps_worker import confined
 from core.process_runner import ProcessTreeRunner
 
 
@@ -38,6 +41,36 @@ def run_tool(argv, folder, activity, deadline, env):
     if result.timed_out:
         raise BuildError("timeout")
     return result
+
+
+def confined_swift(place, *command):
+    """`swift ...` on code an AI wrote: argv and environment with every cache and the home folder inside `place`."""
+    home, cache = Path(place) / "home", str(Path(place) / "modules")
+    home.mkdir(mode=0o700, exist_ok=True)
+    env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(home), "LANG": "en_US.UTF-8", "TMPDIR": str(place),
+           "CLANG_MODULE_CACHE_PATH": cache, "SWIFTPM_MODULECACHE_OVERRIDE": cache}
+    if os.environ.get("DEVELOPER_DIR"):
+        env["DEVELOPER_DIR"] = os.environ["DEVELOPER_DIR"]
+    # SwiftPM cannot start its own sandbox inside this one.
+    return confined(["/usr/bin/xcrun", "swift", command[0], "--disable-sandbox", *command[1:]], place), env
+
+
+def fix_manifest(folder, activity, deadline):
+    """xcodebuild runs Package.swift as a program, with the owner's files readable. So it is read here, inside the limits,
+    and xcodebuild gets a plain copy of the result: no plugin, macro, dependency or compiler flag, and no code of the app."""
+    if list(folder.glob("Package@swift*")):
+        raise ValueError("version-specific package manifest")
+    shutil.rmtree(folder / ".swiftpm", ignore_errors=True)
+    with tempfile.TemporaryDirectory(prefix="apps-package-", dir=folder.parent) as scratch:
+        copy = Path(scratch) / "source"
+        copy.mkdir()
+        shutil.copyfile(folder / "Package.swift", copy / "Package.swift")
+        argv, env = confined_swift(scratch, "package", "dump-package")
+        dumped = run_tool(argv, copy, activity, deadline, env)
+    if dumped.exit_code:
+        raise ValueError("unreadable package manifest")
+    text = static_package(json.loads(dumped.stdout))
+    (folder / "Package.swift").write_text(text, encoding="utf-8")
 
 
 def signing_failure(result):
@@ -99,10 +132,14 @@ def build(folder, state, manifest, activity, budget):
     team = os.environ.get("APPS_IOS_DEVELOPMENT_TEAM")
     if not team or not re.fullmatch(r"[A-Z0-9]{10}", team):
         raise BuildError("signing_unconfigured")
-    private_home = folder / ".test-home"
-    private_home.mkdir(mode=0o700)
-    tested = run_tool(["/usr/bin/xcrun", "swift", "test", "--scratch-path", str(folder / "test-build")],
-                      folder, activity, deadline, {**env, "HOME": str(private_home)})
+    if any((folder / name).exists() for name in ("derived", "Install.xcodeproj", "InstallEntry")):
+        raise BuildError("integration_unsupported")
+    # The tests run on a copy, so they cannot change the reviewed source that is signed below.
+    with tempfile.TemporaryDirectory(prefix="apps-test-", dir=folder.parent) as scratch:
+        copy = Path(scratch) / "source"
+        shutil.copytree(folder, copy, symlinks=True)
+        argv, limits = confined_swift(scratch, "test")
+        tested = run_tool(argv, copy, activity, deadline, limits)
     if tested.exit_code or not re.search(r"Executed [1-9]\d* tests?, with 0 failures", tested.stdout + tested.stderr):
         raise BuildError("tests_failed")
     assets = folder / "Sources/InstallApp/Assets.xcassets"
@@ -113,7 +150,8 @@ def build(folder, state, manifest, activity, budget):
             raise BuildError("tests_failed")
     try:
         project = integrate(folder, manifest["app_key"])
-    except (OSError, ValueError):
+        fix_manifest(folder, activity, deadline)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         raise BuildError("integration_unsupported") from None
     derived = folder / "derived"
     command = ["/usr/bin/xcodebuild", "-project", str(project), "-scheme", "InstallApp",
