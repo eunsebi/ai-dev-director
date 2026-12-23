@@ -15,7 +15,12 @@ import unicodedata
 
 # Must stay identical to the text the company client appends to a request.
 SUFFIX = "격리 구현과 독립 검토. 맥 시험은 별도 Discord 승인 경유. 원본 적용·배포·제출 금지."
-GATES = {"APPS-PRD": ("A4 UI 구성 결재", "A4 PRD 착수"), "APPS-DEMO": ("A4 중간 시연",)}
+GATES = {"APPS-PRD": ("A4 UI 구성 결재", "A4 PRD 착수"), "APPS-DEMO": ("A4 중간 시연",),
+         "APPS-DESIGN": ("A4 초기 시안",), "APPS-FINAL": ("A5 최종 완성",)}
+# The final card starts work only when the owner asks for changes. Confirming it never does.
+DECISION = {"APPS-FINAL": ("revise", "수정 요청")}
+# Must stay identical to company_apps_flow.REVISION, which writes the change request.
+REVISION = re.compile(r"최종 완성 수정 요청 · 결재 본문 SHA256 ([0-9a-f]{64})\n수정 내용:\n((?:> [^\n]*\n)+)승인 시안:\n(.+)", re.S)
 APPROVAL_ID = re.compile(r"A-\d{8}-\d{3}")
 SHA = re.compile(r"[0-9a-f]{64}")
 DETAIL_MAX = 2500
@@ -43,6 +48,36 @@ def quota_reason(snapshot, now):
     return quota_hold(snapshot, now)
 
 
+def required_decision(stage):
+    """(decision, card status) that lets this stage start a mission."""
+    return DECISION.get(stage, ("confirm", "확정"))
+
+
+def history_lines(approval_id):
+    """Board history entries that prove the company processed the owner's decision."""
+    return {f"{label}: {approval_id} · {required_decision(stage)[1]}"
+            for stage, labels in GATES.items() for label in labels}
+
+
+def quote_memo(memo):
+    """Same rule as company_apps_flow.quote_memo."""
+    lines = [line.strip() for line in memo.splitlines() if line.strip()]
+    quoted = "\n".join("> " + line for line in lines)
+    return quoted if len(quoted) <= 1200 else "> " + " / ".join(lines)
+
+
+def revision_matches(spec, approval):
+    """A change request repeats the owner's memo and the design the card names, nothing else."""
+    parts, memo, detail = REVISION.fullmatch(spec), approval.get("memo"), approval["detail"]
+    if not parts or not isinstance(memo, str) or not memo.strip():
+        return False
+    sha, quoted, design = parts.groups()
+    named = re.search(r"^승인 시안: A-\d{8}-\d{3} SHA256 ([0-9a-f]{64})$", detail, re.M)
+    return (sha == approval.get("body_sha256") == body_fingerprint(detail)
+            and quoted == quote_memo(memo) + "\n"
+            and named is not None and named[1] == body_fingerprint(design))
+
+
 def matches(item, approval):
     """True only when the queued request is exactly what the approval card showed."""
     aid, stage = approval.get("id"), approval.get("stage")
@@ -60,6 +95,10 @@ def matches(item, approval):
     if not (request.startswith(head) and request.endswith(tail)):
         return False
     spec = request[len(head):-len(tail)]
+    if approval.get("decision", "confirm") != required_decision(stage)[0]:
+        return False
+    if stage == "APPS-FINAL":
+        return len(detail) < DETAIL_MAX and revision_matches(spec, approval)
     # A body at the snapshot limit may have been cut, so it cannot prove equality.
     return (len(detail) < DETAIL_MAX and normalize(spec) == detail
             and approval.get("body_sha256") == body_fingerprint(spec))

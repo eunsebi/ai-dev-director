@@ -407,7 +407,7 @@ def test_evidence_statement_runs_on_postgres(tmp_path):
     assert raw["work"]["state"] == "working" and raw["work"]["pending"] is False
     assert raw["approvals"] == [card()]
     assert raw["decisions"][0] == {"approval": AID, "decision": "confirm", "status": "done",
-                                   "body_sha256": None, "requested_at": raw["decisions"][0]["requested_at"]}
+                                   "body_sha256": None, "memo": None, "requested_at": raw["decisions"][0]["requested_at"]}
     assert type(raw["decisions"][0]["requested_at"]) in (float, int)
 
 
@@ -509,3 +509,56 @@ def test_plan_alone_cannot_start():
     item = {"project": "sample", "request": request_text()}
     assert not auto_start.matches(item, card(title="[sample] A4 기획 승인"))
     assert not auto_start.matches(item, card(stage="APPS-PLAN"))
+
+
+DESIGN = "기획 확정: 초기 시안\n화면: 전체|목록\n목업 SHA256: " + "a" * 64
+FINAL = f"승인 시안: A-20261224-001 SHA256 {auto_start.body_fingerprint(DESIGN)}\nDirector 미션: MSN-1"
+MEMO = "글자를 크게\n\n  목록 간격 넓게"
+
+
+def final_card(status="수정 요청", **override):
+    return card(status, stage="APPS-FINAL", title="[sample] A5 최종 완성", detail=FINAL, **override)
+
+
+def revision_text(memo=MEMO, design=DESIGN, final=FINAL):
+    return (f"최종 완성 수정 요청 · 결재 본문 SHA256 {auto_start.body_fingerprint(final)}\n수정 내용:\n"
+            f"{auto_start.quote_memo(memo)}\n승인 시안:\n{design}")
+
+
+def test_design_confirmation_starts_and_other_decisions_do_not():
+    detail = auto_start.normalize(SPEC)
+    row = card(stage="APPS-DESIGN", title="[sample] A4 초기 시안", detail=detail, body_sha256=auto_start.body_fingerprint(SPEC))
+    item = {"project": "sample", "request": request_text()}
+    assert auto_start.matches(item, row)
+    assert not auto_start.matches(item, dict(row, decision="revise"))
+
+
+def test_final_revision_must_repeat_the_owner_memo_and_the_approved_design():
+    row = final_card(body_sha256=auto_start.body_fingerprint(FINAL), decision="revise", memo=MEMO)
+    item = lambda **change: {"project": "sample", "request": request_text(revision_text(**change))}
+    assert auto_start.matches(item(), row)
+    assert not auto_start.matches(item(memo=MEMO + "\n배포도 해 줘"), row)
+    assert not auto_start.matches(item(design=DESIGN + "\n화면: 추가"), row)
+    assert not auto_start.matches(item(final=FINAL + " "), row)
+    assert not auto_start.matches(item(), dict(row, decision="confirm"))
+    assert not auto_start.matches(item(), dict(row, memo=None))
+    # A confirmed final card can never start a mission, even with a matching body.
+    assert not auto_start.matches({"project": "sample", "request": request_text(FINAL)}, dict(row, decision="confirm"))
+
+
+def test_host_accepts_only_the_decision_that_starts_work():
+    now = time.time()
+    def decide(kind, status="done", **extra):
+        return dict({"approval": AID, "decision": kind, "status": status, "requested_at": now, "memo": MEMO,
+                     "body_sha256": auto_start.body_fingerprint(FINAL)}, **extra)
+    def board(said):
+        return [{"blocked": f"Apps 한도 갱신 대기 ({AID}) · Director 자동 시작 대기", "history": f"A4 초기 시안: A-20261224-001 · 확정 / A5 최종 완성: {AID} · {said}"}]
+    ask = lambda row, made, said="수정 요청": tick.confirmed([row], made, board(said), {}, now - 60)
+    found = ask(final_card(), [decide("hold"), decide("revise")])
+    assert [(row["decision"], row["memo"]) for row in found] == [("revise", MEMO)]
+    assert ask(final_card("확정"), [decide("confirm")], "확정") == []
+    assert ask(final_card(), [decide("revise"), decide("revise")]) == []
+    assert ask(final_card(), [decide("revise", "running")]) == []
+    assert ask(final_card("대기"), [decide("hold")]) == []
+    assert tick.quota_tick.approved_demand(board("수정 요청")) == {AID}
+    assert tick.quota_tick.approved_demand(board("확정")) == set()

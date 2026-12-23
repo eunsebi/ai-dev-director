@@ -35,7 +35,7 @@ SELECT json_build_object(
         ORDER BY received_at DESC LIMIT 1),
     'decisions', (SELECT coalesce(json_agg(json_build_object(
             'approval', payload->>'approval', 'decision', payload->>'decision', 'status', status,
-            'body_sha256', payload->>'body_sha256', 'requested_at', extract(epoch FROM requested_at))), '[]'::json)
+            'memo', payload->>'memo', 'body_sha256', payload->>'body_sha256', 'requested_at', extract(epoch FROM requested_at))), '[]'::json)
         FROM ops_actions
         WHERE kind = 'company_decision' AND status <> 'failed'
           AND requested_at > now() - interval '30 days')
@@ -109,16 +109,17 @@ def confirmed(approvals, decisions, development, pins, activated_at):
         if not isinstance(blocked, str) or not isinstance(history, str) or "시작 대기" not in blocked:
             continue
         demand = re.match(r"^Apps 한도 갱신 대기 \((A-\d{8}-\d{3})\)(?:$| · )", blocked)
-        if demand and any(f"{label}: {demand[1]} · 확정" in history.split(" / ")
-                          for labels in auto_start.GATES.values() for label in labels):
+        if demand and auto_start.history_lines(demand[1]).intersection(history.split(" / ")):
             waiting.add(demand[1])
     result = []
     for row in approvals:
         aid = row.get("id")
-        if not isinstance(aid, str) or aid not in waiting or row.get("status") != "확정":
+        needed, status = auto_start.required_decision(row.get("stage"))
+        if not isinstance(aid, str) or aid not in waiting or row.get("status") != status:
             continue
-        made = [d for d in decisions if d.get("approval") == aid]
-        if len(made) != 1 or made[0].get("decision") != "confirm" or made[0].get("status") != "done":
+        # A hold leaves the card open, so it is not a decision about starting.
+        made = [d for d in decisions if d.get("approval") == aid and d.get("decision") != "hold"]
+        if len(made) != 1 or made[0].get("decision") != needed or made[0].get("status") != "done":
             continue
         sha, requested = made[0].get("body_sha256"), made[0].get("requested_at")
         if (not isinstance(sha, str) or not auto_start.SHA.fullmatch(sha)
@@ -126,7 +127,8 @@ def confirmed(approvals, decisions, development, pins, activated_at):
                 or aid in pins and pins[aid] != auto_start.fingerprint(row)):
             continue
         card = {key: row.get(key) for key in ("id", "mission", "title", "stage", "detail")}
-        result.append(dict(card, body_sha256=sha))
+        change = {"decision": needed, "memo": made[0].get("memo")} if needed != "confirm" else {}
+        result.append(dict(card, body_sha256=sha, **change))
     return result
 
 

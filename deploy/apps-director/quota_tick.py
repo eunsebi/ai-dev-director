@@ -63,9 +63,9 @@ def approved_demand(rows):
         match = re.match(r"^Apps 한도 갱신 대기 \((A-\d{8}-\d{3})\)(?:$| · )", blocked)
         if match:
             approval = match[1]
-            if any(line == f"{stage}: {approval} · 확정"
-                   for stage in ("A4 PRD 착수", "A4 중간 시연")
-                   for line in row["history"].split(" / ")):
+            lines = [f"{stage}: {approval} · 확정" for stage in ("A4 PRD 착수", "A4 중간 시연", "A4 초기 시안")]
+            lines.append(f"A5 최종 완성: {approval} · 수정 요청")
+            if any(line in lines for line in row["history"].split(" / ")):
                 approvals.add(approval)
     return approvals
 
