@@ -562,3 +562,26 @@ def test_host_accepts_only_the_decision_that_starts_work():
     assert ask(final_card("대기"), [decide("hold")]) == []
     assert tick.quota_tick.approved_demand(board("수정 요청")) == {AID}
     assert tick.quota_tick.approved_demand(board("확정")) == set()
+
+
+def test_new_stages_start_here_only_when_the_owner_turns_the_reserve_on(host):
+    design = dict(stage="APPS-DESIGN", title="[sample] 물준날 · A4 초기 시안")
+
+    def renamed(row):
+        row["approvals"][0].update(design)
+        history = row["work"]["development"][0]
+        history["history"] = history["history"].replace("A4 PRD 착수", "A4 초기 시안")
+        return row
+    host["row"] = renamed(database("대기", decisions=()))
+    assert host["once"]() == 0
+    host["row"] = renamed(database())
+    assert host["once"]() == 0 and not host["runs"]
+    (host["control"] / auto_start.RESERVE_FLAG).touch()
+    assert host["once"]() == 0 and len(host["runs"]) == 1
+
+
+def test_title_label_accepts_the_app_name_and_nothing_else():
+    label = auto_start.title_label
+    assert label("APPS-DESIGN", "sample", "[sample] 물준날 · A4 초기 시안") == label("APPS-DESIGN", "sample", "[sample] A4 초기 시안") == "A4 초기 시안"
+    assert label("APPS-DESIGN", "sample", "[other] 물준날 · A4 초기 시안") is None
+    assert label("APPS-FINAL", "sample", "[sample] 물준날 · A4 초기 시안") is None

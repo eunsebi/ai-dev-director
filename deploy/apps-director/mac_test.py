@@ -18,10 +18,11 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from core.apps_mac_exchange import (
-    APP, BUILD_OR_RUN_ERROR, FAILURE_NAME, MAX_FAILURE_NAMES, MAX_MESSAGE, SHA, extract, read_json, request_id,
-    validate_result, write_json,
+    APP, BUILD_OR_RUN_ERROR, MAX_MESSAGE, SHA, extract, failure_names, read_json, request_id, validate_result,
+    write_json,
 )
 from core.apps_mac_runner import TrialRunner
+from core.apps_work import STAGES as APPS_WORK, clean_progress
 from core.apps_ios_install import KIND as IOS_INSTALL_BUILD, check_manifest as check_install_manifest
 from core import apps_mac_setup
 from core.company_mac_jobs import ARTIFACT_MAX, CAPTURE, JOBS, RENDER, artifact, summary as company_summary
@@ -122,6 +123,10 @@ def mailbox_call(root, message, activity_config=None):
         if not live_mission(root, manifest):
             raise ValueError("Mac mission has ended")
         return base64.b64encode((directory / "source.zip").read_bytes()).decode("ascii")
+    if action == "progress":
+        write_json(directory / "progress.json", clean_progress(message["progress"]))
+        control = directory / "control.json"
+        return {"stored": True, "control": read_json(control) if control.exists() else []}
     if action == "activity":
         from core.apps_mac_activity import clean
         row = clean(message["activity"], manifest)
@@ -251,18 +256,6 @@ def execute(app, folder, activity=None):
             **({"cases": cases} if cases else {}), **({"failures": failures} if failures else {})}
 
 
-def failure_names(output):
-    """Failing XCTest/swift-testing names, e.g. 'ReleaseComplianceTests.testStoreKitConfiguration'."""
-    names = []
-    for match in re.finditer(r"^Test Case '(?:-\[)?([^'\]\n]+?)\]?' failed \(", output, re.M):
-        parts = match[1].replace(" ", ".").split(".")
-        names.append(".".join(parts[-2:]))
-    for match in re.finditer(r"^\S+ Test (\w+)\(\)(?: \S+)* failed after", output, re.M):
-        names.append(match[1])
-    names = [n for n in dict.fromkeys(names) if FAILURE_NAME.fullmatch(n)]
-    return names[:MAX_FAILURE_NAMES]
-
-
 def execute_company(kind, settings, folder):
     from core.process_runner import ProcessTreeRunner
 
@@ -303,6 +296,10 @@ def receive_one(manifest, apps, state, trial, call, setup=None):
         from core.apps_ios_runner import receive
 
         return receive(manifest, apps[app], state, trial, call)
+    if app in APPS_WORK:
+        from core.apps_orca import receive as receive_work
+
+        return receive_work(manifest, apps[app], state, trial, call)
     identity = {"request": rid, "sourceSha256": sha}
     result_path = state / (rid + ".json")
     if result_path.exists():

@@ -173,8 +173,8 @@ def project_ready(state, approval):
     title = approval.get("title")
     if not isinstance(title, str):
         return False
-    found = re.fullmatch(r"\[([a-z][a-z0-9-]{0,29})\] (.+)", title)
-    if not found or found[2] not in auto_start.GATES.get(approval.get("stage"), ()):
+    found = re.match(r"\[([a-z][a-z0-9-]{0,29})\] ", title)
+    if not found or auto_start.title_label(approval.get("stage"), found[1], title) is None:
         return False
     app = found[1]
     try:
@@ -306,6 +306,7 @@ def tick(private_compose, control, env_file, delegate=False, state=None):
     ready = [row for row in confirmed(approvals, _rows(raw.get("decisions")),
                                      raw["work"].get("development"), pins, activated_at)
              if not (control / "attempted" / (row["id"] + ".json")).exists()
+             and (row["stage"] not in auto_start.RESERVE_STAGES or (control / auto_start.RESERVE_FLAG).is_file())
              and (state is None or project_ready(state, row))]
     resume = scoped_resume(state)
     if resume and (control / "resumed-mac" / (resume[1] + ".json")).exists():

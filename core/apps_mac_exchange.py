@@ -216,11 +216,27 @@ FAILURE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.]{0,199}")
 BUILD_OR_RUN_ERROR = "BUILD_OR_RUN_ERROR"
 
 
+def failure_names(output):
+    """Failing XCTest/swift-testing names, e.g. 'ReleaseComplianceTests.testStoreKitConfiguration'."""
+    names = []
+    for match in re.finditer(r"^Test Case '(?:-\[)?([^'\]\n]+?)\]?' failed \(", output, re.M):
+        parts = match[1].replace(" ", ".").split(".")
+        names.append(".".join(parts[-2:]))
+    for match in re.finditer(r"^\S+ Test (\w+)\(\)(?: \S+)* failed after", output, re.M):
+        names.append(match[1])
+    names = [n for n in dict.fromkeys(names) if FAILURE_NAME.fullmatch(n)]
+    return names[:MAX_FAILURE_NAMES]
+
+
 def validate_result(result, manifest):
     from core.apps_ios_install import KIND, validate as validate_install
 
     if manifest.get("stage") == KIND:
         return validate_install(result, manifest)
+    if str(manifest.get("stage")).startswith("apps-"):
+        from core.apps_work import validate as validate_work
+
+        return validate_work(result, manifest)
     keys = {"app", "request", "sourceSha256", "status", "passed", "failed", "approvedAt"}
     if manifest.get("stage") == "company" and isinstance(result, dict) and result.get("status") == "passed":
         from core.company_mac_jobs import artifact

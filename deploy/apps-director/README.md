@@ -93,6 +93,37 @@ the capability through `POST /v1/mac-test/request` with a body containing only
 `sourceApproval: true`. The probe does not register a request. Existing approval requests without
 source metadata keep their current behavior.
 
+## Apps design and development on the Mac
+
+The same scheduled receiver also handles two kinds of Apps work that the company publishes with
+`python3 -m deploy.apps-director.apps_work_tick MAILBOX STATE` (one JSON message on stdin, one JSON reply):
+
+- `apps-mac-design` renders the initial design with an installed headless Chromium.
+- `apps-mac-dev` develops one approved app with Orca workers, one step per receiver run.
+
+Each bundle needs one Mac-use approval, which the site accepts by itself after 20 minutes without an answer.
+Before any work the Mac recomputes every fingerprint and asks `POST /v1/mac-test/evidence` whether the owner
+made this decision on this exact text. Add both entries to `apps` in the local receiver config:
+
+```json
+"apps-mac-design": {"browser": "/absolute/path/to/chrome-headless-shell"},
+"apps-mac-dev": {
+  "root": "/absolute/path/to/an/existing/apps/folder",
+  "orca": "/Applications/Orca.app/Contents/Resources/bin/orca",
+  "limits_tool": "/absolute/path/to/read-apps-limits",
+  "timeout": 900
+}
+```
+
+`root` holds one folder per app and must not be the home folder itself. The receiver must run in the desktop
+login session of the account that uses Orca. Signed install files need the existing `APPS_IOS_DEVELOPMENT_TEAM`.
+When the Mac sleeps, Orca closes or a worker disappears, the next run continues the saved step. A new worker
+starts only after the old one is known to be gone. Remove the two entries to stop pickups.
+
+The company opts in with `COMPANY_APPS_MAC=1` next to its existing `COMPANY_MAC_*` values. The Director starts
+these apps only as a reserve: `COMPANY_APPS_ENGINE=director` on the company side and a `director-reserve-on`
+file in the auto-start control directory.
+
 ## Company cutover
 
 Use `compose.yaml`, `compose.mac.yaml` and `compose.company.yaml` in that order.

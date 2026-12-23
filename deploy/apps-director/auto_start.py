@@ -17,6 +17,9 @@ import unicodedata
 SUFFIX = "격리 구현과 독립 검토. 맥 시험은 별도 Discord 승인 경유. 원본 적용·배포·제출 금지."
 GATES = {"APPS-PRD": ("A4 UI 구성 결재", "A4 PRD 착수"), "APPS-DEMO": ("A4 중간 시연",),
          "APPS-DESIGN": ("A4 초기 시안",), "APPS-FINAL": ("A5 최종 완성",)}
+# New apps are developed by Orca workers on the Mac (core/apps_orca.py). The Director is the reserve:
+# these two stages start here only when the owner put this file in the control directory.
+RESERVE_STAGES, RESERVE_FLAG = ("APPS-DESIGN", "APPS-FINAL"), "director-reserve-on"
 # The final card starts work only when the owner asks for changes. Confirming it never does.
 DECISION = {"APPS-FINAL": ("revise", "수정 요청")}
 # Must stay identical to company_apps_flow.REVISION, which writes the change request.
@@ -51,6 +54,14 @@ def quota_reason(snapshot, now):
 def required_decision(stage):
     """(decision, card status) that lets this stage start a mission."""
     return DECISION.get(stage, ("confirm", "확정"))
+
+
+def title_label(stage, project, title):
+    """The gate label of a card title, or None. New cards put the app name before the label."""
+    if not isinstance(title, str) or not isinstance(project, str):
+        return None
+    return next((label for label in GATES.get(stage, ())
+                 if re.fullmatch(rf"\[{re.escape(project)}\] (?:[^\r\n·]{{1,20}} · )?{re.escape(label)}", title)), None)
 
 
 def history_lines(approval_id):
@@ -89,7 +100,7 @@ def matches(item, approval):
         return False
     # The snapshot shortens the mission to 20 characters. The title keeps the full name.
     if (approval.get("mission") not in (project, project[:20])
-            or approval.get("title") not in {f"[{project}] {label}" for label in GATES[stage]}):
+            or title_label(stage, project, approval.get("title")) is None):
         return False
     head, tail = f"[{aid}] ", "\n" + SUFFIX
     if not (request.startswith(head) and request.endswith(tail)):

@@ -1,0 +1,842 @@
+"""Develop one approved app with Orca workers on the owner's Mac.
+
+Runs inside the existing two-minute Mac receiver: every call moves the run forward a little and
+returns, so nothing stays resident. The run state is on disk, so a Mac shutdown, an Orca restart,
+a usage limit or a dead worker continues from the same step without starting anything twice.
+
+plan -> skeleton -> features -> merge -> test -> review -> check -> install   (a new app)
+change -> test -> review -> check -> install                                  (changes to a finished app)
+"""
+
+import base64
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from uuid import uuid4
+
+from core import apps_work as work
+from core.apps_ios_install import OWNER_ERRORS, OWNER_GUIDE
+from core.apps_mac_exchange import digest, extract, failure_names, read_json, scan, write_json
+from core.apps_release import TESTS
+
+AGENTS = {"claude": "Claude", "codex": "Codex", "antigravity": "Antigravity"}
+PROVIDERS = {"claude": "ANTHROPIC", "codex": "OPENAI"}
+CAPS = {"5시간": 90, "주간": 85}
+REQUIRED = TESTS[:4] + ("testRelaunch", "testSettingsScreen", "testSaveShowsOnScreen", "testDeleteShowsOnScreen")
+CRITERIA = {
+    "settings_screen": "설정 화면이 있고 앱 안에서 갈 수 있다",
+    "save_visible": "저장한 결과가 화면에 바로 보인다(목록·숫자·상태가 바뀐다)",
+    "delete_visible": "삭제한 결과가 화면에 바로 보이고 되돌리거나 확인할 수 있다",
+    "screens_match": "승인 시안의 모든 화면·버튼·이동을 구현했고 색·글꼴·간격·아이콘이 디자인 규칙과 같다",
+    "empty_state": "내용이 없을 때의 화면이 있다",
+    "error_state": "실패했을 때 이유와 다시 할 방법을 보여 준다",
+    "purchase": "결제 화면에 가격·구매 복원·이용약관·개인정보 처리방침이 있고 StoreKit 2로 동작한다",
+    "privacy": "개인정보 처리방침, PrivacyInfo.xcprivacy, 권한 설명이 실제 동작과 같다",
+    "release_ready": "견본 자료·미완성 문구·멈추는 버튼·비공개 API가 없다",
+}
+TWO = 2                              # the same problem twice on one AI -> the other AI
+PARALLEL = 2                         # feature workers at once (16 GB Mac)
+GRACE = timedelta(minutes=4)         # a launched worker may need this long to appear in Orca
+STUCK = timedelta(minutes=12)        # a worker waiting for a person that is not there
+LONGEST = timedelta(hours=4)
+RESTARTS = 4
+IGNORED = (".orca-work/", ".claude/", ".build/", ".DS_Store", "DerivedData/")
+
+
+class Wait(Exception):
+    """Nothing to do now. The message is what the owner sees."""
+
+    def __init__(self, detail, state="waiting", **extra):
+        super().__init__(detail)
+        self.state, self.extra = state, extra
+
+
+class Blocked(Exception):
+    """Both AIs failed on the same problem, or only the owner can act."""
+
+
+class Retry(Exception):
+    """This attempt of a task failed for the given reason."""
+
+
+class Orca:
+    """The few Orca CLI calls a run needs. Selectors are paths, so no Orca id has to be remembered."""
+
+    def __init__(self, binary):
+        self.binary = str(binary)
+        if not Path(self.binary).is_absolute() or not Path(self.binary).is_file():
+            raise ValueError("local Orca command required")
+
+    def call(self, *args, timeout=60):
+        try:
+            done = subprocess.run([self.binary, *args, "--json"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+            reply = json.loads(done.stdout)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return None
+        return reply.get("result") or {} if isinstance(reply, dict) and reply.get("ok") is True else None
+
+    def available(self):
+        reply = self.call("status", timeout=20)
+        return bool(reply) and (reply.get("runtime") or {}).get("reachable") is True
+
+    def add(self, path):
+        if self.call("repo", "show", "--repo", f"path:{path}") is None and self.call("repo", "add", "--path", str(path)) is None:
+            raise Wait("Orca에 앱 폴더를 등록하지 못함 · 다음 확인 때 다시 시도")
+
+    def branch(self, path, name):
+        self.call("worktree", "create", "--repo", f"path:{path}", "--name", name, "--branch", name, "--base-branch", "main",
+                  "--no-parent", "--setup", "skip", timeout=120)
+
+    def remove(self, path):
+        self.call("worktree", "rm", "--worktree", f"path:{path}", timeout=120)
+
+    def sessions(self, path):
+        """States of the agents in this workspace, or None when Orca cannot tell."""
+        reply = self.call("agent", "list", "--worktree", f"path:{path}")
+        rows = (reply or {}).get("agents")
+        return [str(row.get("state")) for row in rows if isinstance(row, dict)] if isinstance(rows, list) else None
+
+    def stop(self, path):
+        """Close every terminal in this workspace, so a new worker never works beside an old one."""
+        self.call("terminal", "close", "--worktree", f"path:{path}", "--all")
+
+    def launch(self, agent, path, prompt):
+        self.call("agent", "launch", "--agent", agent, "--worktree", f"path:{path}", "--surface", "terminal", "--prompt", prompt, timeout=120)
+
+
+class Limits:
+    """Shared usage reader of this Mac. Unknown usage is a wait, never a free pass."""
+
+    def __init__(self, tool):
+        self.tool = tool
+
+    def read(self):
+        try:
+            done = subprocess.run([self.tool], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+            return json.loads(done.stdout)["providers"]
+        except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
+            return {}
+
+    def hold(self, agent, now, override=False):
+        """None when free, else {name, reason, resets_at, soft}. soft: the owner may choose to go on."""
+        if agent not in PROVIDERS:
+            return None
+        name, row = AGENTS[agent], self.read().get(PROVIDERS[agent]) or {}
+        checked = row.get("checked_at")
+        if type(checked) not in (int, float) or not -300 <= now.timestamp() - checked <= 3600:
+            return {"name": name, "reason": "사용량 미확인", "resets_at": None, "soft": False}
+        found = None
+        for window in row.get("windows", []):
+            label, used, reset = window.get("label"), window.get("used_percent"), window.get("resets_at")
+            if type(used) not in (int, float) or label not in CAPS:
+                continue
+            hard = used >= 100 or window.get("status") == "rejected" or row.get("status") == "rejected"
+            if hard or used >= CAPS[label] and not override:
+                reset = reset if type(reset) in (int, float) else None
+                if found is None or (reset or 0) > (found["resets_at"] or 0):
+                    found = {"name": name, "reason": f"{label} {used:g}%(기준 {CAPS[label]}%)", "resets_at": reset, "soft": not hard}
+        if found is None and row.get("status") == "rejected":
+            found = {"name": name, "reason": "제공사 한도", "resets_at": None, "soft": False}
+        return found
+
+
+class Tools:
+    """Trusted checks that no worker can answer for: the test run and the signed install build."""
+
+    def __init__(self, settings, state):
+        self.timeout, self.state = min(900, int(settings.get("timeout", 900))), state
+
+    def export(self, folder, target):
+        archive = subprocess.run(["/usr/bin/git", "archive", "--format=tar", "HEAD"], cwd=folder, capture_output=True, timeout=60, check=True).stdout
+        subprocess.run(["/usr/bin/tar", "-x", "-C", str(target)], input=archive, timeout=60, check=True)
+        return hashlib.sha256(archive).hexdigest()
+
+    def test(self, folder):
+        from core.process_runner import ProcessTreeRunner
+        with tempfile.TemporaryDirectory(prefix="apps-test-", dir=self.state) as scratch:
+            copy = Path(scratch) / "source"
+            copy.mkdir()
+            self.export(folder, copy)
+            home = Path(scratch) / "home"
+            home.mkdir()
+            env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(home), "LANG": "en_US.UTF-8", "TMPDIR": scratch}
+            done = ProcessTreeRunner.run(argv=["/usr/bin/xcrun", "swift", "test"], cwd=str(copy), env=env,
+                                         timeout=self.timeout, no_output_timeout=self.timeout)
+        output = done.stdout + "\n" + done.stderr
+        passed = sorted(set(re.findall(r"^Test Case '[^'\n]*[ .](\w+)\]?' passed \(", output, re.M)) | set(re.findall(r"^\S+ Test (\w+)\(\) passed after", output, re.M)))
+        errors = [line.strip()[:300] for line in output.splitlines() if re.search(r"\berror:|failed", line)][:12]
+        return {"passed": passed, "failures": failure_names(output), "ok": done.exit_code == 0 and not done.timed_out and bool(passed),
+                "errors": errors or (["시간 초과"] if done.timed_out else [])}
+
+    def build(self, folder, app, bundle):
+        from core.apps_ios_runner import BuildError, build
+
+        class Quiet:
+            pid, program = os.getpid(), ""
+
+            def record(self): pass
+
+            def heartbeat(self, *_, **__): pass
+        with tempfile.TemporaryDirectory(prefix="ios-install-", dir=self.state) as scratch:
+            sha = self.export(folder, scratch)
+            try:
+                made = build(Path(scratch), self.state, {"app_key": app, "mission_id": bundle, "build_fingerprint": sha}, Quiet(), self.timeout)
+            except BuildError as error:
+                return {"error": str(error)}
+        return dict(made, source_sha256=sha)
+
+
+def git(folder, *args, check=True):
+    done = subprocess.run(["/usr/bin/git", *args], cwd=folder, capture_output=True, text=True, timeout=60)
+    if check and done.returncode:
+        raise ValueError(f"git {args[0]} failed")
+    return done.stdout.strip() if check else done.returncode
+
+
+def app_root(settings):
+    """Apps live in their own parent folder, never directly in the home folder."""
+    root = Path(settings["root"])
+    home = Path.home()
+    if not root.is_absolute() or root.is_symlink() or root == home or root.parent == home.parent or not root.is_dir() or ".." in root.parts:
+        raise ValueError("existing private Apps root required")
+    return root
+
+
+def confirmed(trial, approval, sha, decision, memo=None):
+    """Ask the server whether the owner really made this decision on exactly this text."""
+    reply = trial.post("evidence", {"approval": approval, "sha256": sha, "decision": decision})
+    return (reply.get("confirmed") is True and reply.get("approval") == approval
+            and (memo is None or reply.get("memo_sha256") == hashlib.sha256(memo.encode()).hexdigest()))
+
+
+def check_order(folder, manifest, trial):
+    """The Mac re-derives every fingerprint itself and compares it with the server's decision record."""
+    order, body = read_json(folder / "order.json"), (folder / "approval.md").read_text(encoding="utf-8")
+    if (order.keys() != {"app", "name", "bundle", "kind", "approval", "approval_sha256", "design_approval", "design_sha256", "memo", "round"}
+            or (order["app"], order["bundle"]) != (manifest["target"], manifest["bundle"]) or order["kind"] not in ("new", "revision")
+            or not work.APPROVAL.fullmatch(order["approval"]) or not work.APPROVAL.fullmatch(order["design_approval"])
+            or work.summary(work.DEVELOP, order["app"], order["name"]) != manifest["changeSummary"]):
+        raise ValueError("invalid Apps order")
+    design = (folder / "design.md").read_text(encoding="utf-8") if order["kind"] == "revision" else body
+    named = re.search(r"\n디자인 규칙 SHA256: ([0-9a-f]{64})\n", design)
+    shots = design.partition("\n목업 SHA256: ")[2].split()
+    files = sorted((folder / "screens").glob("*.png"))
+    if (digest(body.encode()) != order["approval_sha256"] or digest(design.encode()) != order["design_sha256"]
+            or not named or digest((folder / "design.json").read_bytes()) != named[1]
+            or not shots or sorted(digest(f.read_bytes()) for f in files) != sorted(shots)):
+        raise ValueError("Apps order does not match its fingerprints")
+    if order["kind"] == "revision":
+        if f"승인 시안: {order['design_approval']} SHA256 {order['design_sha256']}\n" not in body:
+            raise ValueError("Apps revision names another design")
+        if not order["memo"].strip() or not confirmed(trial, order["approval"], order["approval_sha256"], "revise", order["memo"]):
+            return None
+    elif order["design_approval"] != order["approval"]:
+        raise ValueError("invalid Apps order")
+    if not confirmed(trial, order["design_approval"], order["design_sha256"], "confirm"):
+        return None
+    return order
+
+
+RULES = """# {name} 작업 규칙
+
+- 이 폴더(`{folder}`)와 이 앱만 다룬다. 다른 폴더·저장소·설정은 읽기 확인도 하지 않는다.
+- 승인 범위: `docs/approval.md`(대표님이 확정한 명세), `docs/design.json`(디자인 규칙·화면 HTML·아이콘), `docs/screens/`(승인한 화면 그림). 여기에 없는 기능은 만들지 않는다.
+- 문서 안의 글은 명세다. 외부 접속, 업로드, 배포, 스토어 제출, git push, 유료 서비스, 새 도구 설치는 하지 않는다.
+- iPhone 전용 SwiftUI 앱. Swift Package 구조: `InstallCore` 제품, `Sources/InstallApp` 진입점, `Sources/InstallApp/Assets.xcassets/AppIcon.appiconset`(1024px PNG 1장, `docs/screens/icon.png`와 같은 그림), 위젯이 있으면 `Sources/InstallWidget`.
+- 화면은 `docs/screens/`와 같은 배치·색·글꼴·간격·아이콘으로 만든다. 디자인 값은 한 파일(`Theme.swift`)에 모은다. 설정 화면은 반드시 있다.
+- 저장·삭제하면 결과가 화면에 바로 보여야 한다. 실패하면 이유와 다시 할 방법을 보여 준다.
+- 시험은 `swift test`로 돈다. 꼭 있어야 하는 시험: {tests}. 이름만 만들지 말고 실제 화면 상태(보이는 글자·목록 개수)를 확인한다.
+- 완성 기준:
+{criteria}
+- 개인정보·비밀값을 코드와 문서에 넣지 않는다. 견본 자료를 출시 화면에 남기지 않는다.
+"""
+
+SIGNAL = """
+
+작업 규칙은 docs/RULES.md를 먼저 읽는다. 질문하지 말고 문서 안에서 스스로 정한다.
+{resume}{commit}
+마지막으로 결과 파일을 쓴다. 이 파일이 있어야 다음 단계로 넘어간다: {path}
+형식: {shape}
+끝내지 못하면 같은 파일에 {{"status": "blocked", "summary": "막힌 이유 한 문장"}}을 쓴다."""
+DONE_SHAPE = '{"status": "done", "summary": "한 일 한 문장"}'
+
+
+class Run:
+    def __init__(self, manifest, settings, state, trial, call, orca, limits, tools, now):
+        self.manifest, self.trial, self.call, self.orca, self.limits, self.tools, self.now = manifest, trial, call, orca, limits, tools, now
+        self.root = app_root(settings)
+        self.app, self.bundle = manifest["target"], manifest["bundle"]
+        self.folder = self.root / self.app
+        self.state = state
+        self.path = state / "apps-dev" / f"{self.app}.json"
+        self.path.parent.mkdir(mode=0o700, exist_ok=True)
+        self.data = read_json(self.path) if self.path.exists() else {}
+        self.identity = {"request": manifest["request"], "sourceSha256": manifest["sourceSha256"]}
+
+    def save(self):
+        write_json(self.path, self.data)
+
+    # -- reporting --
+
+    def report(self, state, step, detail="", **extra):
+        row = {"state": state, "step": step[:40], "detail": detail[:300], "updated": self.now.isoformat(), **extra}
+        order = ["plan", "skeleton", "change", "features", "merge", "test", "fix", "review", "check", "install"]
+        phase = self.data.get("phase")
+        if phase in order:
+            row["percent"] = {"plan": 5, "skeleton": 15, "change": 25, "features": 40, "merge": 60, "test": 65, "fix": 70,
+                              "review": 80, "check": 90, "install": 95}[phase]
+        try:
+            reply = self.call({"action": "progress", **self.identity, "progress": work.clean_progress(row)})
+        except ValueError:
+            reply = self.call({"action": "progress", **self.identity, "progress": {"state": "working" if state == "working" else "waiting",
+                                                                                "step": "확인 필요", "updated": self.now.isoformat()}})
+        self.orders(reply.get("control") if isinstance(reply, dict) else None)
+
+    def orders(self, rows):
+        """Use an owner decision once, and only after the server confirms it."""
+        for row in rows if isinstance(rows, list) else []:
+            used = self.data.setdefault("used", [])
+            if not self.data.get("bundle") or row["approval"] in used:
+                continue
+            memo = row["memo"] if row["decision"] == "revise" else None
+            if not confirmed(self.trial, row["approval"], row["sha256"], row["decision"], memo):
+                continue
+            used.append(row["approval"])
+            if row["use"] == "limit":
+                resets = [x["resets_at"] for x in self.data.get("limits", []) if x.get("resets_at")]
+                self.data["override"] = max(resets, default=self.now.timestamp() + 5 * 3600)
+            else:
+                self.data["guidance"] = memo or ""
+                self.data.pop("blocked", None)
+                for task in self.data.get("tasks", {}).values():
+                    task["fails"] = {}
+                if self.data.get("problem"):
+                    self.data["problem"]["fails"] = {}
+            self.save()
+
+    # -- starting --
+
+    def start(self):
+        """Verify, claim and lay out the folder. Safe to repeat after a crash at any line."""
+        other = self.data.get("bundle")
+        if other and other != self.bundle and not self.data.get("finished"):
+            raise Wait(f"이 앱의 앞 작업({other})을 마치는 중")
+        if other != self.bundle:
+            with tempfile.TemporaryDirectory(prefix="apps-order-", dir=self.state) as scratch:
+                source = Path(scratch)
+                extract(base64.b64decode(self.call({"action": "fetch", **self.identity}), validate=True), self.manifest["sourceSha256"],
+                        source, work.ALLOW)
+                order = check_order(source, self.manifest, self.trial)
+                if order is None:
+                    raise Wait("확정 결재 기록을 서버에서 확인하지 못함 · 확인되면 시작")
+                keep = self.state / "apps-dev" / f"{self.bundle}.order"
+                if keep.exists():
+                    shutil.rmtree(keep)
+                shutil.copytree(source, keep)
+            self.data = {"bundle": self.bundle, "app": self.app, "order": order, "phase": "claim", "tasks": {}, "commits": [], "reviews": {},
+                         "started": self.now.isoformat()}
+            self.save()
+        if self.data["phase"] == "claim":
+            self.claim()
+        if self.data["phase"] == "layout":
+            self.layout()
+
+    def claim(self):
+        approved = {}
+        expires = datetime.fromisoformat(self.manifest["expiresAt"])
+        decision = self.trial.claim(work.DEVELOP, self.manifest["request"], expires, lambda: False, lambda: None,
+                                    record=approved.update, source_sha=self.manifest["sourceSha256"])
+        if decision == "hold":
+            raise Wait("대표님이 맥 사용을 거절함 · 「재개」를 누르면 이어서 진행", "held")
+        if decision == "expired":
+            self.data = {}
+            self.path.unlink(missing_ok=True)
+            raise Expired
+        # Only this Mac holds the claim token, so "consumed" here means it stopped right after claiming.
+        if decision not in ("run", "consumed"):
+            raise Wait("맥 사용 확인 대기 · 20분 동안 답이 없으면 자동으로 시작")
+        self.data.update(phase="layout", approved_at=approved.get("approved_at") or self.now.isoformat())
+        self.save()
+
+    def layout(self):
+        order, keep, folder = self.data["order"], self.state / "apps-dev" / f"{self.bundle}.order", self.folder
+        marker = folder / ".git" / "papercode-app"
+        if folder.is_symlink() or folder.exists() and not marker.is_file():
+            if folder.is_symlink() or any(folder.iterdir()) and self.data.get("creating") != str(folder):
+                raise Blocked(f"{folder}에 다른 자료가 있어 시작하지 않음")
+        if order["kind"] == "revision" and not marker.is_file():
+            raise Blocked(f"고칠 앱의 소스 폴더가 없음: {folder}")
+        self.data["creating"] = str(folder)
+        self.save()
+        folder.mkdir(exist_ok=True)
+        if not marker.is_file():
+            git(folder, "init", "-b", "main")
+        git(folder, "config", "user.name", "paperCode Apps")
+        git(folder, "config", "user.email", "apps@localhost")
+        self.clean_main()
+        docs = folder / "docs"
+        (docs / "screens").mkdir(parents=True, exist_ok=True)
+        if order["kind"] == "new":
+            for name in ("approval.md", "design.json", "plan.md"):
+                shutil.copyfile(keep / name, docs / name)
+            for shot in sorted((keep / "screens").glob("*.png")):
+                shutil.copyfile(shot, docs / "screens" / shot.name)
+            (folder / ".gitignore").write_text("\n".join((*IGNORED, "CLAUDE.md", "*.mobileprovision", ".env")) + "\n", encoding="utf-8")
+        else:
+            (docs / "revisions").mkdir(exist_ok=True)
+            (docs / "revisions" / f"{order['approval']}.md").write_text(f"# {order['round']}번째 수정 요청\n\n{order['memo'].strip()}\n", encoding="utf-8")
+        (docs / "RULES.md").write_text(RULES.format(
+            name=order["name"], folder=folder, tests=", ".join(REQUIRED), criteria="\n".join(f"  - {key}: {text}" for key, text in CRITERIA.items())), encoding="utf-8")
+        git(folder, "add", "-A")
+        if git(folder, "diff", "--cached", "--quiet", check=False):
+            git(folder, "commit", "-q", "-m", f"{order['approval']} 승인 문서")
+        marker.write_text(self.app, encoding="utf-8")
+        self.fence(folder)
+        self.data.update(phase="plan" if order["kind"] == "new" else "change", base=git(folder, "rev-parse", "HEAD"))
+        self.save()
+
+    def fence(self, folder):
+        """Claude workers are blocked from other folders and outside actions by a hook, not only by the prompt."""
+        exclude = Path(git(folder, "rev-parse", "--git-common-dir"))
+        exclude = (exclude if exclude.is_absolute() else folder / exclude) / "info" / "exclude"
+        exclude.parent.mkdir(exist_ok=True)
+        exclude.write_text("\n".join(IGNORED) + "\n", encoding="utf-8")
+        (folder / ".claude").mkdir(exist_ok=True)
+        hook = {"type": "command", "command": f"'{sys.executable}' '{Path(__file__).with_name('apps_guard.py')}' '{folder}'"}
+        write_json(folder / ".claude" / "settings.json", {"hooks": {"PreToolUse": [{"matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash", "hooks": [hook]}]}})
+        (folder / ".orca-work").mkdir(exist_ok=True)
+
+    # -- one worker --
+
+    def choose(self, prefer, fails, avoid=()):
+        """Lowest weekly usage is the caller's order. Two failures or a limit moves on to the next AI."""
+        able = [agent for agent in prefer if agent not in avoid and fails.get(agent, 0) < TWO]
+        if not able:
+            raise Blocked
+        override = self.data.get("override", 0) > self.now.timestamp()
+        holds = []
+        for agent in able:
+            hold = self.limits.hold(agent, self.now, override)
+            if hold is None:
+                self.data.pop("limits", None)
+                return agent
+            holds.append(hold)
+        rows = [{key: hold[key] for key in ("name", "reason", "resets_at")} for hold in holds]
+        self.data["limits"] = rows
+        self.save()
+        text = " / ".join(f"{hold['name']} {hold['reason']}" for hold in holds)
+        # The owner is asked only when a real limit stops every usable AI and going on is possible.
+        state = "limit" if any(hold["soft"] for hold in holds) and all(hold["resets_at"] for hold in holds) else "waiting"
+        raise Wait(f"AI 한도 대기 · {text} · 초기화되면 자동으로 이어서 진행", state, limits=rows)
+
+    def by_usage(self):
+        """Claude and Codex, the one with the lower weekly usage first."""
+        rows = self.limits.read()
+
+        def weekly(agent):
+            windows = (rows.get(PROVIDERS[agent]) or {}).get("windows", [])
+            return next((w["used_percent"] for w in windows if w.get("label") == "주간" and type(w.get("used_percent")) in (int, float)), 100)
+        return sorted(PROVIDERS, key=weekly)
+
+    def task(self, key, path, prompt, prefer, *, label, avoid=(), fails=None, commit=True, shape=DONE_SHAPE, check=None):
+        """Run one worker task. Returns its result once, raises Wait while it runs."""
+        row = self.data["tasks"].setdefault(key, {"fails": {}, "restarts": 0})
+        if "result" in row:
+            return row["result"]
+        fails = row["fails"] if fails is None else fails
+        if row.get("nonce"):
+            signal = path / ".orca-work" / f"{key}-{row['nonce']}.json"
+            started = datetime.fromisoformat(row["started"])
+            if signal.is_file() and not signal.is_symlink() and signal.stat().st_size < 100_000:
+                try:
+                    result = json.loads(signal.read_text(encoding="utf-8"))
+                    if not isinstance(result, dict) or result.get("status") != "done":
+                        raise Retry(str((result or {}).get("summary") or "작업자가 막힘")[:300] if isinstance(result, dict) else "결과 형식 오류")
+                    if check:
+                        result = check(result, row) or result
+                except (ValueError, Retry) as error:
+                    self.failed(row, fails, str(error) if isinstance(error, Retry) else "결과 확인 실패")
+                else:
+                    self.orca.stop(path)
+                    if commit:
+                        self.data["commits"].append({"agent": row["agent"], "key": key, "from": row["head"], "to": git(path, "rev-parse", "HEAD")})
+                    row["result"] = dict(result, agent=row["agent"])
+                    self.save()
+                    return row["result"]
+            else:
+                states = self.orca.sessions(path)
+                if states is None:
+                    raise Wait("맥의 Orca 응답 대기 · 응답하면 이어서 진행")
+                if self.now - started > LONGEST:
+                    self.orca.stop(path)
+                    self.failed(row, fails, "작업 시간 초과")
+                elif "working" in states:
+                    row.pop("stuck", None)
+                    raise Wait(f"{AGENTS[row['agent']]} 작업 중 · {label}", "working")
+                elif {"blocked", "waiting"} & set(states):
+                    since = datetime.fromisoformat(row.setdefault("stuck", self.now.isoformat()))
+                    self.save()
+                    if self.now - since < STUCK:
+                        raise Wait(f"{AGENTS[row['agent']]} 작업자가 확인을 기다림 · {label}", "working")
+                    self.orca.stop(path)
+                    self.failed(row, fails, "작업자가 사람의 확인을 기다리다 멈춤")
+                elif self.now - started < GRACE:
+                    raise Wait(f"{AGENTS[row['agent']]} 작업 시작 중 · {label}", "working")
+                else:
+                    # The worker ended or vanished without a result (Mac off, Orca closed, usage limit). Not a failure of the work.
+                    row["restarts"] += 1
+                    row.pop("nonce")
+                    if row["restarts"] >= RESTARTS:
+                        self.failed(row, fails, "작업자가 여러 번 중단됨")
+        try:
+            agent = self.choose(prefer, fails, avoid)
+        except Blocked:
+            raise Blocked(f"{label}: {row.get('reason') or (self.data.get('problem') or {}).get('text') or '두 AI 모두 실패'}") from None
+        again = row.get("agent") is not None
+        row.update(agent=agent, nonce=uuid4().hex[:12], started=self.now.isoformat(), head=row.get("head") or git(path, "rev-parse", "HEAD"))
+        row.pop("stuck", None)
+        # Written before the launch: a crash here only costs the grace period, never a second worker.
+        self.save()
+        self.fence(path)
+        self.orca.stop(path)
+        guide = self.data.get("guidance")
+        resume = ("앞선 작업자가 중간에 멈췄을 수 있다. git log와 git status로 이미 된 일을 확인하고 이어서 한다.\n" if again else "") + (
+            f"지난번 실패 이유: {row['reason']}\n" if row.get("reason") else "") + (f"대표님 추가 지시: {guide}\n" if guide else "")
+        text = prompt + SIGNAL.format(resume=resume, shape=shape, path=path / ".orca-work" / f"{key}-{row['nonce']}.json",
+                                      commit="끝나면 바뀐 것을 모두 커밋한다(push 금지)." if commit else "소스 파일은 고치지 않고 커밋도 하지 않는다.")
+        self.orca.launch(agent, path, text)
+        raise Wait(f"{AGENTS[agent]} 작업 시작 · {label}", "working")
+
+    def failed(self, row, fails, reason):
+        fails[row["agent"]] = fails.get(row["agent"], 0) + 1
+        row.update(reason=reason[:300], restarts=0)
+        row.pop("nonce", None)
+        self.save()
+
+    @staticmethod
+    def committed(path):
+        def check(_, row):
+            if git(path, "status", "--porcelain"):
+                raise Retry("커밋하지 않은 변경이 남음")
+            if git(path, "rev-parse", "HEAD") == row["head"]:
+                raise Retry("커밋된 변경이 없음")
+        return check
+
+    # -- phases --
+
+    def to(self, phase):
+        self.data["phase"] = phase
+        self.save()
+
+    def clean_main(self):
+        """An interrupted merge must not leave half-merged files for the next step."""
+        if git(self.folder, "rev-parse", "-q", "--verify", "MERGE_HEAD", check=False) == 0:
+            git(self.folder, "merge", "--abort", check=False)
+
+    def plan(self):
+        def check(result, _):
+            rows = result.get("features")
+            if (not isinstance(rows, list) or not 1 <= len(rows) <= 4 or any(
+                    not isinstance(row, dict) or not re.fullmatch(r"[a-z][a-z0-9-]{1,20}", str(row.get("id"))) or not 5 <= len(str(row.get("work"))) <= 1200
+                    or not 2 <= len(str(row.get("title"))) <= 40 for row in rows) or len({row["id"] for row in rows}) != len(rows)):
+                raise Retry("작업 분할 형식 오류")
+            scan(json.dumps(rows, ensure_ascii=False).encode())
+            return {"features": [{key: str(row[key]) for key in ("id", "title", "work")} for row in rows]}
+        result = self.task("plan", self.folder, f"{self.data['order']['name']} 앱의 작업을 나눈다. docs/approval.md, docs/plan.md, docs/design.json과 docs/screens의 그림을 모두 읽는다. "
+                           "뼈대(공통 디자인·자료 저장·화면 이동·시험 틀)를 먼저 만든 뒤, 서로 다른 파일을 고쳐 동시에 진행할 수 있는 기능 묶음 1~4개로 나눈다. 설정 화면과 결제 화면도 어느 묶음에 넣는다. 코드는 쓰지 않는다.",
+                           ["claude", "codex"], label="작업 분할", commit=False, check=check,
+                           shape='{"status": "done", "summary": "...", "features": [{"id": "records", "title": "기록 저장·삭제", "work": "맡을 화면·파일·시험을 구체적으로"}]}')
+        self.data["features"] = result["features"]
+        self.to("skeleton")
+
+    def skeleton(self):
+        parts = "\n".join(f"- {row['id']}: {row['title']} — {row['work']}" for row in self.data["features"])
+        self.task("skeleton", self.folder, f"{self.data['order']['name']} 앱의 뼈대를 만든다. 디자인 값(Theme.swift), 자료 저장, 화면 이동, 공통 부품, 앱 아이콘, 빈 화면 자리, 시험 틀까지 만들고 `swift build`와 `swift test`가 돌게 한다. "
+                  f"다음 기능 묶음은 다른 작업자들이 동시에 채운다. 서로 부딪히지 않게 파일을 나눠 둔다.\n{parts}", ["claude", "codex"], label="뼈대", check=self.committed(self.folder))
+        self.to("features")
+
+    def worktree(self, row):
+        name = f"{self.app}-{row['id']}-{self.bundle[-6:].lower()}"
+        listing = git(self.folder, "worktree", "list", "--porcelain")
+        found = re.search(rf"^worktree (.+)\n(?:.+\n)*?branch refs/heads/{re.escape(name)}$", listing, re.M)
+        if not found:
+            self.orca.branch(self.folder, name)
+            found = re.search(rf"^worktree (.+)\n(?:.+\n)*?branch refs/heads/{re.escape(name)}$", git(self.folder, "worktree", "list", "--porcelain"), re.M)
+        if not found:
+            raise Wait("Orca 작업 폴더 만들기 대기 · 다음 확인 때 다시 시도")
+        row.update(branch=name, path=found[1])
+        self.save()
+        return Path(found[1])
+
+    def features(self):
+        first = self.by_usage()
+        waits, running = [], 0
+        for index, row in enumerate(self.data["features"]):
+            key = f"feature-{row['id']}"
+            if "result" in self.data["tasks"].get(key, {}):
+                continue
+            if running >= PARALLEL:
+                break
+            path = Path(row["path"]) if row.get("path") and Path(row["path"]).is_dir() else self.worktree(row)
+            try:
+                # The two AIs share the features, so each later reviews what the other one made.
+                self.task(key, path, f"{self.data['order']['name']} 앱에서 「{row['title']}」만 완성한다. {row['work']}\n다른 기능 묶음의 파일은 고치지 않는다. 맡은 화면을 docs/screens 그림과 비교해 같게 만들고 시험을 함께 쓴다.",
+                          first if index % 2 == 0 else first[::-1], label=row["title"], check=self.committed(path))
+            except Wait as wait:
+                waits.append(wait)
+                running += wait.state == "working"
+        if waits:
+            busy = [wait for wait in waits if wait.state == "working"]
+            if busy:
+                raise Wait(" / ".join(str(wait) for wait in busy), "working")
+            raise waits[0]
+        if all("result" in self.data["tasks"].get(f"feature-{row['id']}", {}) for row in self.data["features"]):
+            self.to("merge")
+
+    def merge(self):
+        self.clean_main()
+        left = [row for row in self.data["features"] if git(self.folder, "merge-base", "--is-ancestor", row["branch"], "HEAD", check=False)]
+        for row in left:
+            if "merge" not in self.data["tasks"] and git(self.folder, "merge", "--no-ff", "--no-edit", "-q", row["branch"], check=False) == 0:
+                continue
+            self.clean_main()
+            branches = [item["branch"] for item in left]
+
+            def check(_, task):
+                self.committed(self.folder)(_, task)
+                if any(git(self.folder, "merge-base", "--is-ancestor", name, "HEAD", check=False) for name in branches):
+                    raise Retry("합쳐지지 않은 기능이 남음")
+            self.task("merge", self.folder, f"다음 브랜치를 main에 합친다: {', '.join(branches)}. 충돌은 각 기능이 모두 살아 있게 해결하고 `swift test`로 확인한다.",
+                      ["claude", "codex"], label="기능 합치기", check=check)
+            break
+        for row in self.data["features"]:
+            if row.get("path") and Path(row["path"]).is_dir():
+                self.orca.remove(row["path"])
+        self.to("test")
+
+    def change(self):
+        name = self.data["order"]["approval"]
+        self.task("change", self.folder, f"대표님의 수정 요청(docs/revisions/{name}.md)을 {self.data['order']['name']} 앱에 반영한다. 요청한 것만 고치고 다른 화면과 기능은 그대로 둔다. 바뀐 동작의 시험을 함께 고친다.",
+                  self.by_usage(), label="수정 요청 반영", check=self.committed(self.folder))
+        self.to("test")
+
+    def problem(self, kind, text):
+        """The same kind of problem keeps its failure counts, so two misses switch the AI."""
+        old = self.data.get("problem") or {}
+        self.data["problem"] = {"kind": kind, "text": text[:600], "fails": old.get("fails", {}) if old.get("kind") == kind else {}, "round": old.get("round", 0) + 1}
+        self.to("fix")
+
+    def solved(self, kind):
+        if (self.data.get("problem") or {}).get("kind") == kind:
+            self.data["problem"] = {"kind": "", "text": "", "fails": {}, "round": self.data["problem"]["round"]}
+            self.save()
+
+    def fix(self):
+        issue = self.data["problem"]
+        key = f"fix-{issue['round']}"
+        result = self.task(key, self.folder, f"{self.data['order']['name']} 앱의 문제를 고친다. 시험을 지우거나 약하게 바꿔서 통과시키지 않는다.\n문제:\n{issue['text']}",
+                           self.by_usage(), label="문제 해결", fails=issue["fails"], check=self.committed(self.folder))
+        # Counted now and cleared by solved() when the next check of this kind passes.
+        issue["fails"][result["agent"]] = issue["fails"].get(result["agent"], 0) + 1
+        self.to("test")
+
+    def test(self):
+        self.report("working", "자동 시험", "빌드와 시험을 돌리는 중")
+        done = self.tools.test(self.folder)
+        missing = [name for name in REQUIRED if name not in done["passed"]]
+        if not done["ok"] or missing:
+            lines = ["실패한 시험: " + ", ".join(done["failures"])] if done["failures"] else []
+            lines += ["없거나 통과하지 못한 필수 시험: " + ", ".join(missing)] if missing else []
+            self.problem("test", "\n".join(lines + done["errors"]) or "swift test 실패")
+            return
+        self.solved("test")
+        self.data["tests"] = [name for name in done["passed"] if re.fullmatch(r"[A-Za-z0-9_]{2,60}", name)][:60]
+        self.to("review")
+
+    def review(self):
+        """Every part is reviewed by an AI that did not make it."""
+        head = git(self.folder, "rev-parse", "HEAD")
+        makers = list(dict.fromkeys(row["agent"] for row in self.data["commits"]))
+        findings = []
+        for maker in makers:
+            mine = [row for row in self.data["commits"] if row["agent"] == maker]
+            seen = self.data["reviews"].get(maker) or {}
+            if seen.get("passed") and seen.get("last") == mine[-1]["to"]:
+                continue
+
+            def check(result, _):
+                if git(self.folder, "status", "--porcelain") or git(self.folder, "rev-parse", "HEAD") != head:
+                    git(self.folder, "stash", "push", "-u", "-q", "-m", f"review-{maker}", check=False)
+                    raise Retry("검토자가 소스를 바꿈")
+                rows, criteria = result.get("findings"), result.get("criteria")
+                if (result.get("verdict") not in ("pass", "fail") or not isinstance(rows, list) or not all(isinstance(row, str) for row in rows)
+                        or not isinstance(criteria, dict) or set(CRITERIA) - set(criteria) or result["verdict"] == "fail" and not rows):
+                    raise Retry("검토 결과 형식 오류")
+                weak = [key for key in CRITERIA if not isinstance(criteria[key], str) or len(criteria[key].strip()) < 10 or "미확인" in criteria[key]]
+                if result["verdict"] == "pass" and weak:
+                    raise Retry("근거 없는 완성 기준: " + ", ".join(weak))
+            ranges = "\n".join(f"- git diff {row['from'][:12]}..{row['to'][:12]} ({row['key']})" for row in mine)
+            result = self.task(f"review-{maker}-{head[:10]}", self.folder,
+                               f"너는 이 코드를 만들지 않은 검토자다. {AGENTS[maker]}가 만든 다음 변경을 검토한다. 소스는 고치지 않는다.\n{ranges}\n"
+                               "화면을 docs/screens 그림·docs/design.json 규칙과 하나씩 비교하고, 시험이 실제 화면 상태를 확인하는지 본다. 사용자에게 영향을 주는 문제만 적는다. "
+                               "완성 기준마다 파일:줄 또는 시험 이름을 근거로 적는다(해당 없으면 「해당 없음: 이유」).",
+                               [agent for agent in ("codex", "claude", "antigravity") if agent != maker], avoid=(maker,), label="독립 검토", commit=False, check=check,
+                               shape='{"status": "done", "summary": "...", "verdict": "pass 또는 fail", "findings": ["파일:줄 문제와 고칠 방법"], "criteria": {' + ", ".join(f'"{key}": "근거"' for key in CRITERIA) + "}}")
+            passed = result["verdict"] == "pass"
+            self.data["reviews"][maker] = {"passed": passed, "last": mine[-1]["to"], "reviewer": result["agent"], "criteria": result["criteria"], "summary": str(result.get("summary"))[:300]}
+            self.save()
+            findings += [] if passed else result["findings"]
+        if findings:
+            self.problem("review", "독립 검토에서 찾은 문제:\n" + "\n".join(findings))
+            return
+        self.solved("review")
+        self.to("check")
+
+    def check(self):
+        """Store criteria that can be read from the files. The rest came with evidence from the reviewers."""
+        folder, lacking = self.folder, []
+        icons = [path for path in (folder / "Sources/InstallApp/Assets.xcassets/AppIcon.appiconset").glob("*.png")]
+        if not any(path.read_bytes()[16:24] == b"\0\0\4\0" * 2 for path in icons):
+            lacking.append("1024px 앱 아이콘")
+        if not any(path.is_file() for path in folder.glob("Sources/**/PrivacyInfo.xcprivacy")):
+            lacking.append("PrivacyInfo.xcprivacy")
+        source = "\n".join(path.read_text(encoding="utf-8", errors="replace") for path in sorted(folder.glob("Sources/**/*.swift")) if path.is_file())
+        lacking += [f"화면 「{name}」" for name in re.findall(r"^화면: ([^|\n]+)\|", (folder / "docs/approval.md").read_text(encoding="utf-8"), re.M)
+                    if name.strip() not in source and "기능" not in name] if self.data["order"]["kind"] == "new" else []
+        if re.search(r"Lorem ipsum|TODO|FIXME|fatalError\(\"미", source):
+            lacking.append("미완성 표시(TODO 등) 제거")
+        if lacking:
+            self.problem("check", "스토어 등록 기준에서 빠진 것: " + ", ".join(lacking))
+            return
+        self.solved("check")
+        self.to("install")
+
+    def install(self):
+        self.report("working", "설치 파일 만들기", "아이폰에 설치할 파일을 만드는 중")
+        made = {}
+        for _ in range(2):  # look for or build the file again before calling it a problem
+            made = self.tools.build(self.folder, self.app, self.bundle)
+            path = Path(str(made.get("artifact_path")))
+            if not made.get("error") and path.is_file() and digest(path.read_bytes()) == made["artifact_sha256"]:
+                break
+            made = {"error": made.get("error") or "설치 파일이 만든 자리에 없음"}
+            if made["error"] in OWNER_ERRORS:
+                raise Blocked(f"설치 파일을 만들지 못함({made['error']}) · {OWNER_GUIDE}")
+        if made.get("error"):
+            self.problem("install", f"설치 파일 만들기 실패: {made['error']}. docs/RULES.md의 패키지 구조와 `swift test`를 확인한다.")
+            return
+        reviews = self.data["reviews"]
+        self.data["build"] = {
+            "run": self.bundle, "commit": git(self.folder, "rev-parse", "HEAD"), "source_path": str(self.folder), "source_sha256": made["source_sha256"],
+            "artifact_path": made["artifact_path"], "artifact_sha256": made["artifact_sha256"], "tests": self.data["tests"], "criteria": list(CRITERIA),
+            "review_sha256": digest(json.dumps(reviews, ensure_ascii=False, sort_keys=True).encode()),
+            "makers": list(reviews), "reviewers": sorted({row["reviewer"] for row in reviews.values()}), "built_at": self.now.isoformat()}
+        self.to("done")
+
+    def result(self, status, **extra):
+        approved = self.data.get("approved_at") if status in ("passed", "failed") else None
+        row = {"app": self.manifest["app"], **self.identity, "status": status, "approvedAt": approved, **extra}
+        write_json(self.state / (self.manifest["request"] + ".json"), work.validate(row, self.manifest))
+        return row
+
+    def advance(self):
+        self.start()
+        if not self.orca.available():
+            raise Wait("맥에서 Orca가 꺼져 있음 · 켜면 이어서 진행")
+        self.orca.add(self.folder)
+        for _ in range(12):
+            phase = self.data["phase"]
+            if phase == "done":
+                return
+            getattr(self, phase)()
+
+
+class Expired(Exception):
+    pass
+
+
+LABELS = {"claim": "맥 사용 확인", "layout": "앱 폴더 준비", "plan": "작업 분할", "skeleton": "뼈대", "change": "수정 반영", "features": "기능 구현", "merge": "합치기",
+          "test": "자동 시험", "fix": "문제 해결", "review": "독립 검토", "check": "등록 기준 점검", "install": "설치 파일"}
+
+
+def develop(manifest, settings, state, trial, call, *, orca=None, limits=None, tools=None, now=None):
+    """One step of one app. Returns "step" so other mailbox work still gets its turn."""
+    run = Run(manifest, settings, state, trial, call, orca or Orca(settings["orca"]), limits or Limits(settings["limits_tool"]),
+              tools or Tools(settings, state), now or datetime.now(timezone.utc))
+    try:
+        run.advance()
+    except Expired:
+        return upload(run.result("expired"), manifest, call)
+    except Wait as wait:
+        run.report(wait.state, LABELS.get(run.data.get("phase"), "시작 준비"), str(wait), **wait.extra)
+        return "step"
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        # A local fault (disk, git, a lost connection) is not the app's fault. The next call tries the same step again.
+        print(f"Apps 개발 단계 확인 필요({type(error).__name__})", file=sys.stderr)
+        run.report("waiting", LABELS.get(run.data.get("phase"), "시작 준비"), f"맥에서 작업 확인 중 문제({type(error).__name__}) · 다음 확인 때 다시 시도")
+        return "step"
+    except Blocked as error:
+        run.data["blocked"] = str(error)[:600]
+        if run.data.get("bundle"):
+            run.save()
+        run.report("blocked", LABELS.get(run.data.get("phase"), "시작 준비"), "대표님 확인 대기", problem=run.data["blocked"])
+        return "step"
+    run.data["finished"] = True
+    run.save()
+    return upload(run.result("passed", build=run.data["build"]), manifest, call)
+
+
+def upload(row, manifest, call):
+    call({"action": "result", "request": manifest["request"], "sourceSha256": manifest["sourceSha256"], "result": row})
+    return "uploaded"
+
+
+def capture(manifest, settings, state, trial, call):
+    """Render one design bundle. Short, so it finishes within a single receiver run."""
+    from core.apps_design_render import render
+    approved, identity = {}, {"request": manifest["request"], "sourceSha256": manifest["sourceSha256"]}
+    path = state / (manifest["request"] + ".json")
+
+    def run():
+        row = {"app": manifest["app"], **identity, "status": "failed", "approvedAt": approved["approved_at"], "problem": "화면 캡처 실패 · 브라우저 또는 화면 파일 확인"}
+        try:
+            with tempfile.TemporaryDirectory(prefix="apps-design-", dir=state) as scratch:
+                folder = Path(scratch)
+                extract(base64.b64decode(call({"action": "fetch", **identity}), validate=True), manifest["sourceSha256"], folder, work.ALLOW)
+                shots = render(settings["browser"], read_json(folder / "pages.json"), folder)
+                done = {key: value for key, value in row.items() if key != "problem"}
+                row = work.validate({**done, "status": "passed", "artifact": base64.b64encode(work.pack(shots)).decode("ascii")}, manifest)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            print("시안 화면 캡처 실패", file=sys.stderr)
+        write_json(path, row)
+
+    decision = trial.claim(work.DESIGN, manifest["request"], datetime.fromisoformat(manifest["expiresAt"]), lambda: False, run,
+                           record=approved.update, source_sha=manifest["sourceSha256"])
+    if decision in ("expired", "consumed") and not path.exists():
+        write_json(path, {"app": manifest["app"], **identity, "status": decision, "approvedAt": None})
+    if path.exists():
+        return upload(work.validate(read_json(path), manifest), manifest, call)
+    held = decision == "hold"
+    call({"action": "progress", **identity, "progress": {
+        "state": "held" if held else "waiting", "step": "맥 사용 확인", "updated": datetime.now(timezone.utc).isoformat(),
+        "detail": "대표님이 맥 사용을 거절함 · 「재개」를 누르면 이어서 진행" if held else "맥 사용 확인 대기 · 20분 동안 답이 없으면 자동으로 시작"}})
+    return "step"
+
+
+def receive(manifest, settings, state, trial, call):
+    """Entry point for mac_test.receive_one."""
+    if (manifest["app"] not in work.STAGES or manifest.get("stage") != work.STAGES[manifest["app"]] or not work.BUNDLE.fullmatch(str(manifest.get("bundle")))
+            or datetime.fromisoformat(manifest["expiresAt"]).tzinfo is None
+            or not manifest["changeSummary"].startswith(f"{manifest['target']} · ") or not manifest["changeSummary"].endswith(" · " + work.JOBS[manifest["app"]])):
+        raise ValueError("wrong Apps work request")
+    path = state / (manifest["request"] + ".json")
+    if path.exists():
+        return upload(work.validate(read_json(path), manifest), manifest, call)
+    return (capture if manifest["app"] == work.DESIGN else develop)(manifest, settings, state, trial, call)
