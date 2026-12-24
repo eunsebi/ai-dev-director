@@ -1,4 +1,4 @@
-"""One Apps worker inside an Orca terminal. It runs one AI once, in that AI's write sandbox, and ends.
+"""One Apps worker, started by a runner (core/apps_runners.py). It runs one AI once, in that AI's write sandbox, and ends.
 
 Usage: python3 apps_worker.py <job.json>
 
@@ -20,6 +20,11 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from core.apps_mac_exchange import write_json  # noqa: E402
+from core.apps_runners import boot  # noqa: E402
 
 IDLE = 30 * 60      # no output for this long: the AI hangs
 SAFE = 120          # a stop request waits this long for the running command
@@ -134,6 +139,12 @@ def events(line, running):
     return "\n".join(shown)
 
 
+def remember(path, child):
+    """Note the AI's process group, so it can still be ended when this wrapper is force-killed."""
+    born = subprocess.run(["/bin/ps", "-o", "lstart=", "-p", str(child.pid)], capture_output=True, text=True, timeout=20, env={"LC_ALL": "C"}).stdout.split()
+    write_json(Path(path), {"group": child.pid, "born": " ".join(born), "boot": boot()})
+
+
 def end(child):
     for sig, wait in ((signal.SIGTERM, 10), (signal.SIGKILL, 5)):
         try:
@@ -217,6 +228,8 @@ def main(path):
             # Closing the terminal must not leave the AI running without a lock.
             for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
                 signal.signal(sig, lambda *_: (end(child), os._exit(1)))
+            if job.get("ai"):
+                remember(job["ai"], child)
             if typed:
                 child.stdin.write(job["prompt"].encode())
                 child.stdin.close()

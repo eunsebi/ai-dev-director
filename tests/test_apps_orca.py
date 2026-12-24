@@ -4,6 +4,7 @@ import base64
 import hashlib
 import importlib.util
 import json
+import os
 import re
 import struct
 import subprocess
@@ -151,6 +152,7 @@ class Tools:
 class World:
     def __init__(self, tmp_path):
         self.now, self.server, self.orca, self.played = START, Server(), Orca(), 0
+        self.slept, self.boot = 0, "first"
         self.mailbox, self.nas, self.state, self.root = (tmp_path / n for n in ("mailbox", "nas", "mac", "Apps"))
         for path in (self.mailbox, self.nas, self.state, self.root):
             path.mkdir(mode=0o700)
@@ -189,7 +191,7 @@ class World:
         if path.exists():
             return apps_orca.upload(work.validate(read_json(path), manifest), manifest, self.call)
         return apps_orca.develop(manifest, {"root": str(self.root)}, self.state, self.trial, self.call,
-                                 orca=self.orca, limits=self.limits, tools=self.tools, now=self.now)
+                                 runner=self.orca, limits=self.limits, tools=self.tools, now=self.now)
 
     def status(self, bundle="A-20261224-001"):
         return work.status(self.mailbox, self.nas, work.DEVELOP, bundle, self.now)
@@ -239,8 +241,12 @@ class World:
 
 
 @pytest.fixture
-def world(tmp_path):
-    return World(tmp_path)
+def world(tmp_path, monkeypatch):
+    world = World(tmp_path)
+    # The Mac of the test: awake as long as its clock runs, unless a test puts it to sleep or restarts it.
+    monkeypatch.setattr(apps_orca.Run, "awake", lambda _: (world.now - START).total_seconds() - world.slept)
+    monkeypatch.setattr(apps_orca.Run, "boot", lambda _: world.boot)
+    return world
 
 
 def phase(world, app="sample"):
@@ -1039,3 +1045,56 @@ def test_a_repair_that_changed_nothing_does_not_use_up_a_try(world, empty, stops
     path.write_text(json.dumps(data, ensure_ascii=False))
     world.step()
     assert bool(read_json(path).get("blocked")) == stops
+
+
+@pytest.mark.parametrize("how", ["sleep", "restart"])
+def test_time_the_mac_was_off_is_neither_a_failure_nor_working_time(world, how):
+    world.server.mac = "run"
+    world.publish()
+    world.run(until=lambda: phase(world) == "skeleton" and len(world.orca.jobs) == 2)
+    folder = world.root / "sample"
+    for _ in range(apps_orca.RESTARTS + 2):  # the worker is gone after every time, with half a file left
+        (folder / f"half{len(world.orca.jobs)}.swift").write_text("// half\n")
+        world.orca.live.pop(str(folder))
+        world.now += timedelta(hours=8)
+        if how == "sleep":
+            world.slept += 8 * 3600
+        else:
+            world.boot = f"boot{len(world.orca.jobs)}"
+        world.step()
+    row = read_json(world.state / "apps-dev/sample.json")["tasks"]["skeleton"]
+    assert row["restarts"] == 0 and row["fails"] == {} and phase(world) == "skeleton"
+    assert apps_orca.git(folder, "status", "--porcelain") == "" and "half2.swift" in apps_orca.git(folder, "ls-files")
+
+
+def test_four_hours_of_work_while_awake_is_still_the_limit(world, monkeypatch):
+    monkeypatch.setattr(apps_orca.Run, "sleep", staticmethod(lambda _: None))
+    world.server.mac = "run"
+    world.publish()
+    world.run(until=lambda: phase(world) == "skeleton" and len(world.orca.jobs) == 2)
+    world.step(5 * 60)
+    row = read_json(world.state / "apps-dev/sample.json")["tasks"]["skeleton"]
+    assert list(row["fails"].values()) == [1] and row["reason"] == "작업 시간 초과"
+
+
+def test_a_lock_git_left_at_shutdown_does_not_stop_the_work(tmp_path):
+    apps_orca.git(tmp_path, "init", "-q", "-b", "main")
+    old, new = tmp_path / ".git/index.lock", tmp_path / ".git/HEAD.lock"
+    old.write_text("")
+    new.write_text("")
+    os.utime(old, (0, 0))
+    apps_orca.unlock(tmp_path)
+    assert not old.exists() and new.exists()
+
+
+def test_a_mac_that_stopped_answering_is_shown_as_switched_off_until_it_returns(world):
+    world.server.mac = "run"
+    world.publish()
+    world.step()
+    world.now += timedelta(minutes=44)
+    assert "꺼져" not in world.status()["detail"]
+    world.now += timedelta(minutes=2)
+    assert world.status()["state"] == "waiting" and world.status()["detail"].startswith("맥이 꺼져 있어 대기 중")
+    assert work.board(world.mailbox, world.now)[0]["detail"] == world.status()["detail"]
+    world.step()
+    assert "꺼져" not in world.status()["detail"]

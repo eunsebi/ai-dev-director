@@ -1,20 +1,19 @@
-"""Develop one approved app with Orca workers on the owner's Mac.
+"""Develop one approved app with AI workers on the owner's Mac.
 
 Runs inside the existing two-minute Mac receiver: every call moves the run forward a little and
-returns, so nothing stays resident. The run state is on disk, so a Mac shutdown, an Orca restart,
-a usage limit or a dead worker continues from the same step without starting anything twice.
+returns, so nothing stays resident. The run state is on disk, so a Mac shutdown or sleep, a usage
+limit or a dead worker continues from the same step without starting anything twice. Where a worker
+runs is the setting `runner` (core/apps_runners.py); the run itself does not depend on it.
 
 plan -> skeleton -> features -> merge -> test -> review -> check -> simulate -> install   (a new app)
 change -> test -> review -> check -> simulate -> install                                  (changes to a finished app)
 """
 
 import base64
-import fcntl
 import hashlib
 import json
 import os
 import re
-import shlex
 import shutil
 import subprocess
 import sys
@@ -28,6 +27,7 @@ from core import apps_work as work
 from core.apps_ios_install import OWNER_ERRORS, OWNER_GUIDE
 from core.apps_mac_exchange import digest, extract, failure_names, read_json, scan, write_json
 from core.apps_release import TESTS
+from core.apps_runners import Orca, awake, boot, create  # noqa: F401  (Orca: the optional runner)
 
 AGENTS = {"claude": "Claude", "codex": "Codex", "antigravity": "Antigravity"}
 PROVIDERS = {"claude": "ANTHROPIC", "codex": "OPENAI"}
@@ -51,7 +51,8 @@ EVIDENCE = re.compile(r"\.swift:\d+|\btest[A-Z]\w+")  # a place in the source or
 TWO = 2                              # the same problem twice on one AI -> the other AI
 PARALLEL = 2                         # feature workers at once (16 GB Mac)
 GRACE = timedelta(minutes=4)         # a launched worker may need this long to take its lock
-LONGEST = timedelta(hours=4)
+LONGEST = timedelta(hours=4)          # of time the Mac was awake
+NAP = timedelta(minutes=3)            # more time missing than this: the Mac slept or restarted during the work
 RESTARTS = 4
 FIXES = 8                            # repairs in one bundle before the owner is asked
 BIG = 20 * 1024 * 1024
@@ -83,82 +84,6 @@ class Blocked(Exception):
 
 class Retry(Exception):
     """This attempt of a task failed for the given reason."""
-
-
-class Orca:
-    """The few Orca CLI calls a run needs. Selectors are paths, so no Orca id has to be remembered."""
-
-    def __init__(self, binary, state, models=None):
-        self.binary, self.state, self.models = str(binary), Path(state), models or {}
-        if not Path(self.binary).is_absolute() or not Path(self.binary).is_file():
-            raise ValueError("local Orca command required")
-
-    def call(self, *args, timeout=60):
-        try:
-            done = subprocess.run([self.binary, *args, "--json"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
-            reply = json.loads(done.stdout)
-        except (OSError, ValueError, subprocess.TimeoutExpired):
-            return None
-        return reply.get("result") or {} if isinstance(reply, dict) and reply.get("ok") is True else None
-
-    def available(self):
-        reply = self.call("status", timeout=20)
-        return bool(reply) and (reply.get("runtime") or {}).get("reachable") is True
-
-    def add(self, path):
-        if self.call("repo", "show", "--repo", f"path:{path}") is None and self.call("repo", "add", "--path", str(path)) is None:
-            raise Wait("Orca에 앱 폴더를 등록하지 못함 · 다음 확인 때 다시 시도")
-
-    def branch(self, path, name):
-        self.call("worktree", "create", "--repo", f"path:{path}", "--name", name, "--branch", name, "--base-branch", "main",
-                  "--no-parent", "--setup", "skip", timeout=120)
-
-    def remove(self, path):
-        self.call("worktree", "rm", "--worktree", f"path:{path}", timeout=120)
-
-    def stop(self, path):
-        """Close every terminal in this workspace, so a new worker never works beside an old one."""
-        self.call("terminal", "close", "--worktree", f"path:{path}", "--all")
-
-    def file(self, path, kind):
-        folder = self.state / "apps-dev" / "workers"
-        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-        return folder / f"{hashlib.sha256(str(path).encode()).hexdigest()[:20]}.{kind}"
-
-    def working(self, path):
-        """The worker holds this lock for exactly as long as it lives (core/apps_worker.py)."""
-        with open(self.file(path, "lock"), "a") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return True
-        return False
-
-    def ended(self, path, nonce):
-        """How this worker ended, or None when it left no note (still starting, or killed)."""
-        note = self.file(path, f"{nonce}.end")
-        return read_json(note) if note.exists() else None
-
-    def halt(self, path, nonce):
-        """Ask the worker to end between two commands."""
-        self.file(path, f"{nonce}.stop").touch(mode=0o600)
-
-    def launch(self, agent, path, prompt, nonce, signal, title):
-        """Not `orca agent launch`: that starts every AI with its permission checks off."""
-        job = self.file(path, "job")
-        for old in job.parent.glob(f"{job.stem}.*"):
-            if old.suffix in (".end", ".stop"):
-                old.unlink()
-        write_json(job, {"agent": agent, "path": str(path), "prompt": prompt, "signal": str(signal), "lock": str(self.file(path, "lock")),
-                         "stop": str(self.file(path, f"{nonce}.stop")), "ended": str(self.file(path, f"{nonce}.end")), "receiver": receiver(), **self.models.get(agent, {})})
-        command = shlex.join((sys.executable, str(Path(__file__).with_name("apps_worker.py")), str(job)))
-        self.call("terminal", "create", "--worktree", f"path:{path}", "--title", title[:60], "--command", command, timeout=120)
-
-
-def receiver():
-    """launchd names the running job in its environment. Empty when started by hand."""
-    name = os.environ.get("XPC_SERVICE_NAME", "")
-    return name if re.fullmatch(r"[A-Za-z0-9._-]{3,120}", name) and not name.startswith("application.") else ""
 
 
 class Limits:
@@ -264,6 +189,16 @@ def git(folder, *args, check=True):
     return done.stdout.rstrip() if check else done.returncode
 
 
+def unlock(folder):
+    """A lock git left when the computer went off would stop every later step. One from before this start has no owner."""
+    started = time.time() - time.clock_gettime(time.CLOCK_MONOTONIC)  # CLOCK_MONOTONIC counts sleep too
+    repo = Path(folder) / ".git"
+    for pattern in ("*.lock", "refs/**/*.lock", "worktrees/*/*.lock"):
+        for lock in repo.glob(pattern):
+            if lock.stat().st_mtime < started - 60:
+                lock.unlink()
+
+
 def required(folder):
     """Tests this app must pass, read from what the owner approved."""
     docs = Path(folder) / "docs"
@@ -355,8 +290,8 @@ DONE_SHAPE = '{"status": "done", "summary": "한 일 한 문장"}'
 
 
 class Run:
-    def __init__(self, manifest, settings, state, trial, call, orca, limits, tools, now):
-        self.manifest, self.trial, self.call, self.orca, self.limits, self.tools, self.now = manifest, trial, call, orca, limits, tools, now
+    def __init__(self, manifest, settings, state, trial, call, runner, limits, tools, now):
+        self.manifest, self.trial, self.call, self.runner, self.limits, self.tools, self.now = manifest, trial, call, runner, limits, tools, now
         self.root = app_root(settings)
         self.app, self.bundle = manifest["target"], manifest["bundle"]
         self.folder = self.root / self.app
@@ -367,6 +302,8 @@ class Run:
         self.identity = {"request": manifest["request"], "sourceSha256": manifest["sourceSha256"]}
 
     sleep = staticmethod(time.sleep)
+    awake = staticmethod(awake)
+    boot = staticmethod(boot)
 
     def save(self):
         write_json(self.path, self.data)
@@ -396,6 +333,7 @@ class Run:
             row = work.clean_progress(row)
         except ValueError:
             row = {"state": "working" if state == "working" else "waiting", "step": "확인 필요", "updated": self.now.isoformat()}
+        self.note(row)
         reply = self.call({"action": "progress", **self.identity, "progress": row})
         for wait in (15, 30):
             # The site refused the short board message (429 or a lost connection). The stored progress is not affected.
@@ -404,6 +342,18 @@ class Run:
             self.sleep(wait)
             reply = self.call({"action": "progress", **self.identity, "progress": row})
         self.orders(reply.get("control") if isinstance(reply, dict) else None)
+
+    def note(self, row):
+        """The same news as the board, in a file, written when it changes."""
+        line = " · ".join(str(row[key]) for key in ("state", "step", "detail", "problem") if row.get(key)).replace("\n", " ")
+        log = self.path.with_suffix(".log")
+        last = self.data.get("noted")
+        if line != last:
+            with open(log, "a", encoding="utf-8") as file:
+                file.write(f"{row['updated']} {line}\n")
+            if self.data.get("bundle"):
+                self.data["noted"] = line
+                self.save()
 
     def orders(self, rows):
         """Use an owner decision once, and only after the server confirms it."""
@@ -557,19 +507,25 @@ class Run:
             signal = path / ".orca-work" / f"{key}-{row['nonce']}.json"
             started = datetime.fromisoformat(row["started"])
             ready = signal.is_file() and not signal.is_symlink() and signal.stat().st_size < 100_000
-            late = self.now - started > LONGEST
+            ran, interrupted = self.ran(row, started)
+            late = ran > LONGEST
             if not ready and not late:
-                if self.orca.working(path):
+                if self.runner.working(path):
                     raise Wait(f"{AGENTS[row['agent']]} 작업 중 · {label}", "working")
-                if self.orca.ended(path, row["nonce"]) is None and self.now - started < GRACE:
+                if self.runner.ended(path, row["nonce"]) is None and self.now - started < GRACE:
                     raise Wait(f"{AGENTS[row['agent']]} 작업 시작 중 · {label}", "working")
-            if ready and not late and self.orca.working(path):
+            if ready and not late and self.runner.working(path):
                 try:
                     json.loads(signal.read_text(encoding="utf-8"))
                 except ValueError:  # still being written
                     raise Wait(f"{AGENTS[row['agent']]} 작업 중 · {label}", "working") from None
             # Nothing is inspected or committed while the worker could still change it.
             self.release(path, label)
+            if ready and interrupted:
+                try:
+                    json.loads(signal.read_text(encoding="utf-8"))
+                except ValueError:  # the Mac went off while it was written
+                    ready = False
             if ready:
                 try:
                     result = json.loads(signal.read_text(encoding="utf-8"))
@@ -592,8 +548,9 @@ class Run:
                 if late:
                     self.failed(row, fails, "작업 시간 초과")
                 else:
-                    # The worker ended or vanished without a result (Mac off, Orca closed, usage limit). Not a failure of the work.
-                    if not (self.orca.ended(path, row["nonce"]) or {}).get("stopped"):
+                    # The worker ended or vanished without a result (usage limit, crash). Not a failure of the work,
+                    # and nothing that happened while the Mac slept or was off is counted at all.
+                    if not interrupted and not (self.runner.ended(path, row["nonce"]) or {}).get("stopped"):
                         row["restarts"] += 1
                     row.pop("nonce")
                     self.save()
@@ -604,24 +561,42 @@ class Run:
         except Blocked:
             raise Blocked(self.story(f"{label}: {row.get('reason') or (self.data.get('problem') or {}).get('text') or '두 AI 모두 실패'}")) from None
         again = row.get("agent") is not None
-        row.update(agent=agent, place=str(path), nonce=uuid4().hex[:12], started=self.now.isoformat(), head=row.get("head") or git(path, "rev-parse", "HEAD"))
+        row.update(agent=agent, place=str(path), nonce=uuid4().hex[:12], started=self.now.isoformat(), clock={"boot": self.boot(), "awake": self.awake()}, head=row.get("head") or git(path, "rev-parse", "HEAD"))
         # Written before the launch: a crash here only costs the grace period, never a second worker.
         self.save()
         self.fence(path)
-        self.orca.stop(path)
+        self.runner.stop(path)
         guide = self.data.get("guidance")
         resume = ("앞선 작업자가 중간에 멈췄을 수 있다. git log와 git status로 이미 된 일을 확인하고 이어서 한다.\n" if again else "") + (
             f"지난번 실패 이유: {row['reason']}\n" if row.get("reason") else "") + (f"대표님 추가 지시: {guide}\n" if guide else "")
         text = prompt + SIGNAL.format(resume=resume, shape=shape, path=path / ".orca-work" / f"{key}-{row['nonce']}.json",
                                       commit="커밋은 하지 않는다. 바뀐 파일은 맥 프로그램이 확인한 뒤 커밋한다." if commit else "소스 파일은 고치지 않고 커밋도 하지 않는다.")
-        self.orca.launch(agent, path, text, row["nonce"], path / ".orca-work" / f"{key}-{row['nonce']}.json", f"{self.data['order']['name']} · {label}")
+        self.runner.launch(agent, path, text, row["nonce"], path / ".orca-work" / f"{key}-{row['nonce']}.json", f"{self.data['order']['name']} · {label}")
         raise Wait(f"{AGENTS[agent]} 작업 시작 · {label}", "working")
 
+    def ran(self, row, started):
+        """(how long this attempt ran while the Mac was awake, whether the Mac slept or restarted during it)"""
+        wall, clock = self.now - started, row.get("clock")
+        if not clock:  # started before this was recorded
+            return wall, False
+        if clock["boot"] != self.boot():
+            return timedelta(), True
+        ran = timedelta(seconds=self.awake() - clock["awake"])
+        return ran, wall - ran > NAP
+
+    def steady(self, work, failed):
+        """A check that the Mac slept through says nothing about the app, so it is run again."""
+        wall, up = time.time(), self.awake()
+        done = work()
+        if failed(done) and (time.time() - wall) - (self.awake() - up) > 60:
+            raise Wait("확인하는 동안 맥이 잠들어 다음 확인 때 다시 실행")
+        return done
+
     def release(self, path, label):
-        """Close the worker's terminal and see its lock free. If it is still ending, the next run looks again."""
-        self.orca.stop(path)
+        """End the worker and see its lock free. If it is still ending, the next run looks again."""
+        self.runner.stop(path)
         for _ in range(5):
-            if not self.orca.working(path):
+            if not self.runner.working(path):
                 return
             self.sleep(1)
         raise Wait(f"작업자가 끝나기를 기다리는 중 · {label}", "working")
@@ -688,8 +663,8 @@ class Run:
         places = [self.folder, *(Path(row["path"]) for row in self.data.get("features", []) if row.get("path") and Path(row["path"]).is_dir())]
         for path in places:
             for row in self.data["tasks"].values():
-                if row.get("nonce") and "result" not in row and row.get("place") == str(path) and self.orca.working(path):
-                    self.orca.halt(path, row["nonce"])
+                if row.get("nonce") and "result" not in row and row.get("place") == str(path) and self.runner.working(path):
+                    self.runner.halt(path, row["nonce"])
                     busy = True
         raise Wait("작업자가 하던 명령을 끝내고 멈추는 중" if busy else "대표님이 멈춤 · 한 일은 모두 보관함 · 「다시 시작」을 누르면 이어서 진행", "held", paused=True)
 
@@ -740,10 +715,10 @@ class Run:
         listing = git(self.folder, "worktree", "list", "--porcelain")
         found = re.search(rf"^worktree (.+)\n(?:.+\n)*?branch refs/heads/{re.escape(name)}$", listing, re.M)
         if not found:
-            self.orca.branch(self.folder, name)
+            self.runner.branch(self.folder, name)
             found = re.search(rf"^worktree (.+)\n(?:.+\n)*?branch refs/heads/{re.escape(name)}$", git(self.folder, "worktree", "list", "--porcelain"), re.M)
         if not found:
-            raise Wait("Orca 작업 폴더 만들기 대기 · 다음 확인 때 다시 시도")
+            raise Wait("작업 폴더 만들기 대기 · 다음 확인 때 다시 시도")
         row.update(branch=name, path=found[1])
         self.save()
         return Path(found[1])
@@ -788,7 +763,7 @@ class Run:
                       ["claude", "codex"], label=f"「{row['title']}」 합치기", check=check)
         for row in self.data["features"]:
             if row.get("path") and Path(row["path"]).is_dir():
-                self.orca.remove(row["path"])
+                self.runner.remove(row["path"])
         self.to("test")
 
     def change(self):
@@ -841,7 +816,7 @@ class Run:
 
     def test(self):
         self.report("working", "자동 시험", "빌드와 시험을 돌리는 중")
-        done = self.tools.test(self.folder)
+        done = self.steady(lambda: self.tools.test(self.folder), lambda done: not done["ok"])
         missing = [name for name in required(self.folder) if name not in done["passed"]]
         if not done["ok"] or missing:
             lines = ["실패한 시험: " + ", ".join(done["failures"])] if done["failures"] else []
@@ -934,7 +909,7 @@ class Run:
         shots = folder / ".orca-work" / "simulator"
         if self.data.get("shots") != head or not all((shots / f"{number}.png").is_file() for number in ("first", *numbers)):
             self.report("working", "시뮬레이터 확인", "가상 아이폰에서 앱을 열어 화면을 캡처하는 중")
-            made = self.tools.simulate(folder, self.app, self.data["order"]["name"], numbers, shots)
+            made = self.steady(lambda: self.tools.simulate(folder, self.app, self.data["order"]["name"], numbers, shots), lambda made: made.get("error"))
             if made.get("error") and made["app"]:
                 self.problem("simulate", f"{made['error']}: {made.get('detail', '')}\ndocs/RULES.md의 「시뮬레이터 확인」을 따른다. iPhone에서만 컴파일되는 코드도 살핀다.")
                 return
@@ -980,7 +955,7 @@ class Run:
         self.report("working", "설치 파일 만들기", "아이폰에 설치할 파일을 만드는 중")
         made = {}
         for _ in range(2):  # look for or build the file again before calling it a problem
-            made = self.tools.build(self.folder, self.app, self.bundle, self.data["order"]["name"])
+            made = self.steady(lambda: self.tools.build(self.folder, self.app, self.bundle, self.data["order"]["name"]), lambda made: made.get("error"))
             path = Path(str(made.get("artifact_path")))
             if not made.get("error") and path.is_file() and digest(path.read_bytes()) == made["artifact_sha256"]:
                 break
@@ -1007,9 +982,11 @@ class Run:
 
     def advance(self):
         self.start()
-        if not self.orca.available():
+        if not self.runner.available():
             raise Wait("맥에서 Orca가 꺼져 있음 · 켜면 이어서 진행")
-        self.orca.add(self.folder)
+        if self.runner.add(self.folder) is False:
+            raise Wait("Orca에 앱 폴더를 등록하지 못함 · 다음 확인 때 다시 시도")
+        unlock(self.folder)
         self.pause()
         for _ in range(12):
             phase = self.data["phase"]
@@ -1026,9 +1003,9 @@ LABELS = {"claim": "맥 사용 확인", "layout": "앱 폴더 준비", "plan": "
           "test": "자동 시험", "fix": "문제 해결", "review": "독립 검토", "check": "등록 기준 점검", "simulate": "시뮬레이터 확인", "install": "설치 파일"}
 
 
-def develop(manifest, settings, state, trial, call, *, orca=None, limits=None, tools=None, now=None):
+def develop(manifest, settings, state, trial, call, *, runner=None, limits=None, tools=None, now=None):
     """One step of one app. Returns "step" so other mailbox work still gets its turn."""
-    run = Run(manifest, settings, state, trial, call, orca or Orca(settings["orca"], state, settings.get("models")), limits or Limits(settings["limits_tool"]),
+    run = Run(manifest, settings, state, trial, call, runner or create(settings, state), limits or Limits(settings["limits_tool"]),
               tools or Tools(settings, state), now or datetime.now(timezone.utc))
     try:
         run.advance()

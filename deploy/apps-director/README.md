@@ -99,7 +99,7 @@ The same scheduled receiver also handles two kinds of Apps work that the company
 `python3 -m deploy.apps-director.apps_work_tick MAILBOX STATE` (one JSON message on stdin, one JSON reply):
 
 - `apps-mac-design` renders the initial design with an installed headless Chromium.
-- `apps-mac-dev` develops one approved app with Orca workers, one step per receiver run.
+- `apps-mac-dev` develops one approved app with AI workers, one step per receiver run.
 
 Each bundle needs one Mac-use approval, which the site accepts by itself after 20 minutes without an answer.
 Before any work the Mac recomputes every fingerprint and asks `POST /v1/mac-test/evidence` whether the owner
@@ -109,20 +109,34 @@ made this decision on this exact text. Add both entries to `apps` in the local r
 "apps-mac-design": {"browser": "/absolute/path/to/chrome-headless-shell"},
 "apps-mac-dev": {
   "root": "/absolute/path/to/an/existing/apps/folder",
-  "orca": "/Applications/Orca.app/Contents/Resources/bin/orca",
+  "runner": "direct",
   "limits_tool": "/absolute/path/to/read-apps-limits",
   "timeout": 900,
   "models": {"claude": {"model": "sonnet", "effort": "medium"}}
 }
 ```
 
-`models` is optional. `root` holds one folder per app and must not be the home folder itself. The receiver must run in the desktop
-login session of the account that uses Orca. Signed install files need the existing `APPS_IOS_DEVELOPMENT_TEAM`.
-When the Mac sleeps, Orca closes or a worker disappears, the next run continues the saved step. A new worker
-starts only after the old one is known to be gone. Remove the two entries to stop pickups.
+`models` is optional. `root` holds one folder per app and must not be the home folder itself. Signed install files
+need the existing `APPS_IOS_DEVELOPMENT_TEAM`. Remove the two entries to stop pickups.
 
-Workers run through `core/apps_worker.py`, a one-shot wrapper inside an Orca terminal, never through `orca agent
-launch` (which turns permission checks off). Claude and Codex can write only to the app folder and temporary
+`runner` picks where a worker runs (`core/apps_runners.py`); the default is `direct`.
+
+- `direct`: the receiver makes git worktrees itself (`<root>/.worktrees/`) and starts each worker as a detached
+  process. No other application has to be open. The launchd job needs no extra key for the worker to outlive the
+  receiver, but it must not set `ProcessType` to `Background`: workers inherit it and builds run throttled.
+- `orca`: the same worker inside an Orca terminal. Needs `"orca": "/Applications/Orca.app/Contents/Resources/bin/orca"`.
+
+Without Orca the progress is on the board, in `<state>/apps-dev/<app>.log` (one line per change) and in
+`<state>/apps-dev/logs/` (the output of each worker, `direct` only).
+
+The receiver is a LaunchAgent, so it runs only while the account is logged in. With FileVault, work continues after
+the owner logs in following a restart. While the Mac sleeps or is off nothing runs; afterwards the saved step goes on
+with the files the interrupted worker left. That time counts neither as a failed attempt nor toward the four-hour
+limit of a worker. A new worker starts only after the old one, and an AI that outlived it, are gone. When the Mac has
+not reported for 45 minutes, the status from `apps_work_tick` says it is switched off.
+
+Workers run through `core/apps_worker.py`, a one-shot wrapper, never through `orca agent launch` (which turns
+permission checks off). Claude and Codex can write only to the app folder and temporary
 files, have no network and cannot commit or push. Antigravity gets no write access and only reviews. The receiver
 inspects the changed files and commits them under the name of the AI that made them. The tests run with
 the same limits, also the ones inside the install build. Only xcodebuild, the signature checks and packing run outside.

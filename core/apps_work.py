@@ -33,6 +33,8 @@ NAME = re.compile(r"[^·\r\n<>|]{1,20}")
 APPROVAL = re.compile(r"A-\d{8}-\d{3}")
 STATES = ("waiting", "working", "limit", "blocked", "held")
 RESULTS = ("passed", "failed", "expired", "consumed")
+# The Mac reports every two minutes; one tick with tests, simulator and install build can take close to this.
+SILENT = timedelta(minutes=45)
 PROGRESS_KEYS = {"state", "step", "detail", "updated", "percent", "limits", "problem", "index", "total", "agent", "since", "done", "next", "action", "todo", "paused"}
 TEXTS = {"step": 40, "detail": 300, "problem": 600, "agent": 40, "next": 60, "action": 200, "todo": 200}
 
@@ -188,6 +190,13 @@ def validate(result, manifest):
     return result
 
 
+def silent(progress, now):
+    """Show a Mac that stopped answering as switched off, unless the work waits for the owner anyway."""
+    if progress["state"] in ("held", "blocked") or now - datetime.fromisoformat(progress["updated"]) < SILENT:
+        return progress
+    return {**progress, "state": "waiting", "detail": "맥이 꺼져 있어 대기 중 · 켜고 로그인하면 자동으로 이어서 진행"}
+
+
 def status(mailbox, state, kind, bundle, now=None):
     """What the NAS knows: {"state": none|published|expired|<progress state>|passed|failed, ...}."""
     path = state / f"{kind}-{bundle}.json"
@@ -195,16 +204,17 @@ def status(mailbox, state, kind, bundle, now=None):
         return {"state": "none"}
     manifest = read_json(path)
     directory = mailbox / request_id(manifest["request"])
+    now = now or datetime.now(timezone.utc)
     row = {"state": "published", "request": manifest["request"], "expires": manifest["expiresAt"]}
     if not (directory / "request.json").exists():
         return dict(row, state="none")
     if (directory / "progress.json").exists():
         progress = clean_progress(read_json(directory / "progress.json"))
-        row.update(progress, seen=progress["updated"])
+        row.update(progress if (directory / "result.json").exists() else silent(progress, now), seen=progress["updated"])
     if (directory / "result.json").exists():
         result = validate(read_json(directory / "result.json"), manifest)
         row.update({k: result[k] for k in ("build", "problem", "artifact") if k in result}, state=result["status"])
-    elif expired(mailbox, manifest, now or datetime.now(timezone.utc)):
+    elif expired(mailbox, manifest, now):
         row["state"] = "expired"
     return row
 
@@ -224,7 +234,7 @@ def control(mailbox, state, bundle, orders):
         write_json(path, orders)
 
 
-def board(mailbox):
+def board(mailbox, now=None):
     """Every unfinished development bundle, for the live board. Only the typed progress leaves the NAS."""
     rows = []
     for path in sorted(mailbox.glob("*/progress.json")):
@@ -234,5 +244,5 @@ def board(mailbox):
         manifest = read_json(directory / "request.json")
         if manifest["app"] == DEVELOP:
             rows.append({"app": manifest["target"], "name": manifest["changeSummary"].split(" · ")[1], "bundle": manifest["bundle"],
-                         "request": manifest["request"], **clean_progress(read_json(path))})
+                         "request": manifest["request"], **silent(clean_progress(read_json(path)), now or datetime.now(timezone.utc))})
     return rows[:8]
