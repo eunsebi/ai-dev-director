@@ -17,3 +17,7 @@ companion.local.json
 *.db
 *.sqlite3
 CLAUDE.md
+CLAUDE.original.md
+
+# graphify knowledge graph (generated, rebuilt locally)
+graphify-out/
