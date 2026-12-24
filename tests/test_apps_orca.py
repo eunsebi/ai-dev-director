@@ -983,3 +983,26 @@ def test_workers_are_told_not_to_measure_pixels(world):
     world.run(until=lambda: phase(world) == "fix")
     assert apps_orca.PIXELS in (world.root / "sample/docs/RULES.md").read_text()
     assert "앱의 문제를 고친다" in world.orca.jobs[-1][2] and apps_orca.PIXELS in world.orca.jobs[-1][2]
+
+
+@pytest.mark.parametrize("repeated", [False, True])
+def test_new_findings_are_not_the_same_problem(world, repeated):
+    """Reported 2026-12-24: every review found something else, and two good repairs would have stopped the app for days."""
+    world.publish()
+    world.server.mac = "run"
+    data, asked = {}, {}
+    for _ in range(80):
+        world.step()
+        data = read_json(world.state / "apps-dev/sample.json") if (world.state / "apps-dev/sample.json").exists() else {}
+        rounds = data.get("fixes", 0)
+        if rounds == 3:
+            break
+        for job in world.orca.jobs[world.played:]:
+            if "만들지 않은 검토자" in job[2]:
+                asked[rounds] = job[2]
+                world.play(*job, verdict="fail", findings=[f"문제 {rounds}번"], repeated=repeated)
+            else:
+                world.play(*job)
+        world.played = len(world.orca.jobs)
+    assert "지난번에 지적해 고치게 한 문제" not in asked[0] and "문제 0번" in asked[1] and "문제 1번" in asked[2]
+    assert sum(data["misses"].get("review", {}).values()) == (2 if repeated else 0)
