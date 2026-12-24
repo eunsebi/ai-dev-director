@@ -925,14 +925,15 @@ def test_a_review_with_evidence_is_kept_even_if_the_reviewer_could_not_run_tests
     assert len(again) == launches
 
 
-def test_a_worker_may_answer_that_the_app_had_nothing_to_repair_when_it_did_not_open(world):
+@pytest.mark.parametrize("answer", ["done", "blocked"])
+def test_a_worker_may_answer_that_the_app_had_nothing_to_repair_when_it_did_not_open(world, answer):
     """Reported 2026-12-24: one unexplained build failure was given to a worker that had nothing to change."""
     world.publish()
     world.server.mac = "run"
     world.tools.simulator = [{"error": "시뮬레이터에서 앱이 바로 꺼짐", "detail": "01", "app": True}]
     world.run(until=lambda: phase(world) == "fix")
     opened = world.tools.opened
-    world.finish(change=False)
+    world.finish(change=False, status=answer)
     world.run()
     data = read_json(world.state / "apps-dev/sample.json")
     assert world.tools.opened == opened + 1 and world.tools.builds == 1 and data["fixes"] == 1
@@ -952,3 +953,23 @@ def test_a_build_that_stops_without_a_compile_error_is_the_tools_fault(tmp_path,
             apps_simulator.show(tmp_path, "sample", "물준날", ["01"], tmp_path / "out", 60, tool=lambda *_: SimpleNamespace(exit_code=65, stdout=text, stderr=""))
         assert text in (tmp_path / "simulator-build.log").read_text()
     assert "A.swift:3:1" in caught.value.detail
+
+
+def test_an_app_that_waits_for_another_ai_after_empty_repairs_is_opened_again(world):
+    """The state of 2026-12-24 14:33: both tries of one AI found nothing and the other AI was at its weekly limit."""
+    world.publish()
+    world.server.mac = "run"
+    world.tools.simulator = [{"error": "시뮬레이터용 빌드 실패", "detail": "", "app": True}]
+    world.run(until=lambda: phase(world) == "fix")
+    path = world.state / "apps-dev/sample.json"
+    data = read_json(path)
+    row = data["tasks"]["fix-1"]
+    row.pop("nonce")
+    row["reason"] = "고칠 오류를 찾지 못함"
+    data["misses"] = {"simulate": {row["agent"]: 2}}
+    path.write_text(json.dumps(data, ensure_ascii=False))
+    world.orca.live.clear()
+    world.played = len(world.orca.jobs)
+    world.run()
+    data = read_json(path)
+    assert world.tools.builds == 1 and data["fixes"] == 1 and not data["misses"]["simulate"]

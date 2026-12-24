@@ -544,8 +544,8 @@ class Run:
             return next((w["used_percent"] for w in windows if w.get("label") == "주간" and type(w.get("used_percent")) in (int, float)), 100)
         return sorted(PROVIDERS, key=weekly)
 
-    def task(self, key, path, prompt, prefer, *, label, fails=None, commit=True, shape=DONE_SHAPE, check=None):
-        """Run one worker task. Returns its result once, raises Wait while it runs."""
+    def task(self, key, path, prompt, prefer, *, label, fails=None, commit=True, shape=DONE_SHAPE, check=None, unsure=False):
+        """Run one worker task. Returns its result once, raises Wait while it runs. unsure: "nothing to do here" is an answer too."""
         row = self.data["tasks"].setdefault(key, {"fails": {}, "restarts": 0})
         if "result" in row:
             return row["result"]
@@ -573,7 +573,7 @@ class Run:
                     wrong = self.keep(path, row, key) if commit else ""
                     if wrong:
                         raise Retry(wrong)
-                    if not isinstance(result, dict) or result.get("status") != "done":
+                    if not isinstance(result, dict) or result.get("status") != "done" and not unsure:
                         raise Retry(str((result or {}).get("summary") or "작업자가 막힘")[:300] if isinstance(result, dict) else "결과 형식 오류")
                     if check:
                         result = check(result, row) or result
@@ -810,8 +810,15 @@ class Run:
             self.data["fixes"] = self.data.get("fixes", 0) + 1
         # The app could not be opened, and that can also be the simulator's fault: "nothing to repair" is an answer, so it is opened again.
         doubt = issue["kind"] == "simulate" and self.data.get("shots") != git(self.folder, "rev-parse", "HEAD")
+        row = self.data["tasks"].get(key) or {}
+        if doubt and "result" not in row and not row.get("nonce") and row.get("reason") and row["head"] == git(self.folder, "rev-parse", "HEAD"):
+            # Workers looked and changed nothing. Opening the app again tells more than waiting days for another AI.
+            row["result"] = {"status": "done", "summary": row["reason"], "agent": row["agent"]}
+            misses.clear()
+            self.to("test")
+            return
         result = self.task(key, self.folder, f"{self.data['order']['name']} 앱의 문제를 고친다. 시험을 지우거나 약하게 바꿔서 통과시키지 않는다.\n문제:\n{issue['text']}",
-                           self.by_usage(), label="문제 해결", fails=misses, check=None if doubt else self.committed(self.folder))
+                           self.by_usage(), label="문제 해결", fails=misses, check=None if doubt else self.committed(self.folder), unsure=doubt)
         if self.data["tasks"][key]["head"] != git(self.folder, "rev-parse", "HEAD"):
             misses[result["agent"]] = misses.get(result["agent"], 0) + 1
         self.to("test")
