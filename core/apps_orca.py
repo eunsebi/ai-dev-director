@@ -35,6 +35,7 @@ CAPS = {"5시간": 90, "주간": 85}
 REQUIRED = TESTS[:4] + ("testRelaunch", "testSettingsScreen", "testSaveShowsOnScreen", "testDeleteShowsOnScreen")
 # An approved screen that deletes records by itself: data the user loses, so these are never left to the worker's choice.
 AUTO_DELETE = re.compile(r"자동(?:으로)? ?(?:비우|비워|삭제|지우|지워)")
+LAYOUT_TEST = "testLayoutFitsAllSizes"  # required where the rules of the app's folder name it
 AUTO_TESTS = ("testAutoDeleteOnlyExpired", "testAutoDeleteKeepsOthers", "testAutoDeleteOff")
 CRITERIA = {
     "settings_screen": "설정 화면이 있고 앱 안에서 갈 수 있다",
@@ -54,7 +55,7 @@ GRACE = timedelta(minutes=4)         # a launched worker may need this long to t
 LONGEST = timedelta(hours=4)          # of time the Mac was awake
 NAP = timedelta(minutes=3)            # more time missing than this: the Mac slept or restarted during the work
 RESTARTS = 4
-FIXES = 8                            # repairs in one bundle before the owner is asked
+FIXES = 3                            # repairs in one bundle before the owner is asked
 BIG = 20 * 1024 * 1024
 IGNORED = (".orca-work/", ".claude/", ".build/", ".DS_Store", "DerivedData/")
 APPROVED = ("docs/approval.md", "docs/design.json", "docs/plan.md", "docs/RULES.md", "docs/screens", "docs/revisions", ".gitignore")
@@ -205,7 +206,9 @@ def required(folder):
     approved = "\n".join(path.read_text(encoding="utf-8") for path in (docs / "approval.md", docs / "design.json") if path.is_file())
     # A change request about it may remove the feature, so its tests are then the reviewer's matter.
     changed = any(AUTO_DELETE.search(path.read_text(encoding="utf-8")) for path in docs.glob("revisions/*.md"))
-    return REQUIRED + (AUTO_TESTS if AUTO_DELETE.search(approved) and not changed else ())
+    rules = docs / "RULES.md"
+    layout = (LAYOUT_TEST,) if rules.is_file() and LAYOUT_TEST in rules.read_text(encoding="utf-8") else ()
+    return REQUIRED + layout + (AUTO_TESTS if AUTO_DELETE.search(approved) and not changed else ())
 
 
 def app_root(settings):
@@ -253,10 +256,31 @@ def check_order(folder, manifest, trial):
     return order
 
 
+BLOCKING = ("출시를 막을 문제만 findings에 적고 하나라도 있으면 fail로 한다: 기능이 안 되거나 자료를 잃음, 버튼을 누를 수 없거나 화면을 벗어날 수 없음, 완성 기준·확정 화면과 다름, "
+            "보통 글자 크기(xSmall~xxxLarge)에서 글자가 잘리거나 겹침, 손쉬운 사용 글자(AX1~AX5)에서 내용을 읽을 방법이 없음. "
+            "그 밖의 것(손쉬운 사용 글자에서 줄바꿈이 어색함, 드문 값의 표기 차이 등)은 suggestions에 적고 이것만 있으면 pass로 한다. ")
+REVIEW_SHAPE = ('{"status": "done", "summary": "...", "verdict": "pass 또는 fail", "findings": ["파일:줄 문제와 고칠 방법"], "suggestions": ["파일:줄 나중에 다듬을 점"], '
+                '"repeated": "true 또는 false", "criteria": {' + ", ".join(f'"{key}": "근거"' for key in CRITERIA) + "}}")
+
+
+def weak(criteria):
+    """Criteria without evidence."""
+    return [key for key in CRITERIA if not isinstance(criteria.get(key), str) or len(criteria[key].strip()) < 10
+            or "미확인" in criteria[key] and (criteria[key].strip().startswith("미확인") or not EVIDENCE.search(criteria[key]))]
+
+
+def suggestions(result):
+    rows = result.get("suggestions")
+    return [str(row)[:600] for row in rows][:20] if isinstance(rows, list) else []
+
+
 STEPS = {"new": ("plan", "skeleton", "features", "merge", "test", "review", "check", "simulate", "install"), "revision": ("change", "test", "review", "check", "simulate", "install")}
 
 PIXELS = ("맥 프로그램은 화면이 없는 곳에서 새 사본으로 시험을 돌린다. 화면을 그려 점의 색이나 위치를 재는 시험은 작업자에게서 통과해도 거기서 실패할 수 있으니 쓰지 않는다. "
           "보이는 모양은 시뮬레이터 확인 단계가 확정 그림과 비교하므로, 시험은 상태와 값(무엇을 보이는지, 겹치지 않게 계산한 크기)을 확인한다.")
+LAYOUT = (f"글자 잘림·겹침은 검토 전에 시험 `{LAYOUT_TEST}` 하나가 한꺼번에 잡는다. 글자 크기 12단계(xSmall~AX5)와 화면 폭 320·375·390·440을 모두 돌며, "
+          "모든 화면에서 잘리거나 겹칠 수 있는 자리(한 줄 글자, 나란히 놓은 버튼·값, 탭, 고정한 높이·폭)를 Core Text로 잰 글자 크기와 쓸 수 있는 자리로 확인하고, "
+          "실패는 (화면·크기·폭·자리)를 모두 모아 한 번에 알린다. 화면 배치와 시험은 `Theme.swift`의 같은 크기표와 계산을 쓴다. 맥에서는 iPhone의 글자 확대가 자동으로 적용되지 않으므로 크기표로 직접 계산한다.")
 WORK_MAX = 4000  # letters of work described for one feature
 RULES = """# {name} 작업 규칙
 
@@ -271,6 +295,7 @@ RULES = """# {name} 작업 규칙
 - 저장·삭제하면 결과가 화면에 바로 보여야 한다. 실패하면 이유와 다시 할 방법을 보여 준다.
 - 시험은 `swift test --disable-sandbox`로 돈다(작업자는 이미 쓰기 제한 안에서 돈다). 이 폴더 밖 쓰기·네트워크·`.git` 쓰기는 막혀 있으니 돌아갈 길을 찾지 않는다. 커밋은 맥 프로그램이 확인한 뒤 한다.
 - {pixels}
+- {layout}
 - 시뮬레이터 확인: 맥 프로그램이 iPhone 시뮬레이터(가상 아이폰)에서 앱을 실행 인자 `-approvedScreen 01`처럼 열어 화면마다 캡처하고 `docs/screens/01.png`와 비교한다. 이 인자를 받으면 번호에 맞는 화면을 그림과 같은 상태·예시 자료·날짜로 바로 연다. 예시 자료는 메모리에만 두고 사용자 저장소에 쓰지 않는다. 이 코드와 예시 자료는 모두 `#if targetEnvironment(simulator)`로 감싸 실제 iPhone용 설치 파일에 들어가지 않게 한다. 인자가 없으면 시뮬레이터에서도 평소처럼 첫 실행 화면과 빈 저장소로 연다.
 - 꼭 있어야 하는 시험을 만든다. 꼭 있어야 하는 시험: {tests}. 이름만 만들지 말고 실제 화면 상태(보이는 글자·목록 개수)를 확인한다.
 - 완성 기준:
@@ -447,8 +472,9 @@ class Run:
         else:
             (docs / "revisions").mkdir(exist_ok=True)
             (docs / "revisions" / f"{order['approval']}.md").write_text(f"# {order['round']}번째 수정 요청\n\n{order['memo'].strip()}\n", encoding="utf-8")
-        (docs / "RULES.md").write_text(RULES.format(pixels=PIXELS, 
-            name=order["name"], folder=folder, tests=", ".join(required(folder)), criteria="\n".join(f"  - {key}: {text}" for key, text in CRITERIA.items())), encoding="utf-8")
+        (docs / "RULES.md").write_text(RULES.format(pixels=PIXELS, layout=LAYOUT,
+            
+            name=order["name"], folder=folder, tests=", ".join(dict.fromkeys((*required(folder), LAYOUT_TEST))), criteria="\n".join(f"  - {key}: {text}" for key, text in CRITERIA.items())), encoding="utf-8")
         git(folder, "add", "-A")
         if git(folder, "diff", "--cached", "--quiet", check=False):
             git(folder, "commit", "-q", "-m", f"{order['approval']} 승인 문서")
@@ -497,7 +523,7 @@ class Run:
             return next((w["used_percent"] for w in windows if w.get("label") == "주간" and type(w.get("used_percent")) in (int, float)), 100)
         return sorted(PROVIDERS, key=weekly)
 
-    def task(self, key, path, prompt, prefer, *, label, fails=None, commit=True, shape=DONE_SHAPE, check=None, unsure=False):
+    def task(self, key, path, prompt, prefer, *, label, fails=None, commit=True, shape=DONE_SHAPE, check=None, unsure=False, level="light"):
         """Run one worker task. Returns its result once, raises Wait while it runs. unsure: "nothing to do here" is an answer too."""
         row = self.data["tasks"].setdefault(key, {"fails": {}, "restarts": 0})
         if "result" in row:
@@ -561,6 +587,7 @@ class Run:
         except Blocked:
             raise Blocked(self.story(f"{label}: {row.get('reason') or (self.data.get('problem') or {}).get('text') or '두 AI 모두 실패'}")) from None
         again = row.get("agent") is not None
+        level = "high" if fails.get(agent) else level  # the light model failed at this: once with the high one
         row.update(agent=agent, place=str(path), nonce=uuid4().hex[:12], started=self.now.isoformat(), clock={"boot": self.boot(), "awake": self.awake()}, head=row.get("head") or git(path, "rev-parse", "HEAD"))
         # Written before the launch: a crash here only costs the grace period, never a second worker.
         self.save()
@@ -571,7 +598,7 @@ class Run:
             f"지난번 실패 이유: {row['reason']}\n" if row.get("reason") else "") + (f"대표님 추가 지시: {guide}\n" if guide else "")
         text = prompt + SIGNAL.format(resume=resume, shape=shape, path=path / ".orca-work" / f"{key}-{row['nonce']}.json",
                                       commit="커밋은 하지 않는다. 바뀐 파일은 맥 프로그램이 확인한 뒤 커밋한다." if commit else "소스 파일은 고치지 않고 커밋도 하지 않는다.")
-        self.runner.launch(agent, path, text, row["nonce"], path / ".orca-work" / f"{key}-{row['nonce']}.json", f"{self.data['order']['name']} · {label}")
+        self.runner.launch(agent, path, text, row["nonce"], path / ".orca-work" / f"{key}-{row['nonce']}.json", f"{self.data['order']['name']} · {label}", level)
         raise Wait(f"{AGENTS[agent]} 작업 시작 · {label}", "working")
 
     def ran(self, row, started):
@@ -649,7 +676,7 @@ class Run:
     def story(self, reason):
         """For the exception card: why it stopped and how far it came."""
         done = self.where().get("done") or ["앱 폴더 준비"]
-        return f"{reason[:400]}\n완료한 곳: {', '.join(done)}\n지금까지 고친 횟수: {self.data.get('fixes', 0)}번"
+        return f"{reason[:450]}\n완료한 곳: {', '.join(done)}\n지금까지 고친 횟수: {self.data.get('fixes', 0)}번"
 
     def pause(self):
         """The owner pressed stop on the board. Workers end between two commands; their work is committed and kept."""
@@ -699,15 +726,15 @@ class Run:
         result = self.task("plan", self.folder, f"{self.data['order']['name']} 앱의 작업을 나눈다. docs/approval.md, docs/plan.md, docs/design.json과 docs/screens의 그림을 모두 읽는다. "
                            "뼈대(공통 디자인·자료 저장·화면 이동·시험 틀)를 먼저 만든 뒤, 서로 다른 파일을 고쳐 동시에 진행할 수 있는 기능 묶음 1~4개로 나눈다. 설정 화면과 (승인 문서에 있으면) 결제 화면도 어느 묶음에 넣는다. 코드는 쓰지 않는다. "
                            f"id는 영문 소문자로 시작하는 2~21자(소문자·숫자·-), title은 2~40자, work는 묶음마다 {WORK_MAX // 2}자 안쪽으로 쓴다.",
-                           ["claude", "codex"], label="작업 분할", commit=False, check=check,
+                           ["claude", "codex"], label="작업 분할", commit=False, check=check, level="high",
                            shape='{"status": "done", "summary": "...", "features": [{"id": "records", "title": "기록 저장·삭제", "work": "맡을 화면·파일·시험을 구체적으로"}]}')
         self.data["features"] = result["features"]
         self.to("skeleton")
 
     def skeleton(self):
         parts = "\n".join(f"- {row['id']}: {row['title']} — {row['work']}" for row in self.data["features"])
-        self.task("skeleton", self.folder, f"{self.data['order']['name']} 앱의 뼈대를 만든다. 디자인 값(Theme.swift), 자료 저장, 화면 이동, 공통 부품, 앱 아이콘, 빈 화면 자리, 시험 틀까지 만들고 `swift build`와 `swift test`가 돌게 한다. "
-                  f"다음 기능 묶음은 다른 작업자들이 동시에 채운다. 서로 부딪히지 않게 파일을 나눠 둔다.\n{parts}", ["claude", "codex"], label="뼈대", check=self.committed(self.folder))
+        self.task("skeleton", self.folder, f"{self.data['order']['name']} 앱의 뼈대를 만든다. 디자인 값(Theme.swift), 자료 저장, 화면 이동, 공통 부품, 앱 아이콘, 빈 화면 자리, 시험 틀(`{LAYOUT_TEST}`의 크기표·화면 목록 포함)까지 만들고 `swift build`와 `swift test`가 돌게 한다. "
+                  f"다음 기능 묶음은 다른 작업자들이 동시에 채운다. 서로 부딪히지 않게 파일을 나눠 둔다.\n{parts}", ["claude", "codex"], label="뼈대", check=self.committed(self.folder), level="high")
         self.to("features")
 
     def worktree(self, row):
@@ -735,7 +762,7 @@ class Run:
             path = Path(row["path"]) if row.get("path") and Path(row["path"]).is_dir() else self.worktree(row)
             try:
                 # The two AIs share the features, so each later reviews what the other one made.
-                self.task(key, path, f"{self.data['order']['name']} 앱에서 「{row['title']}」만 완성한다. {row['work']}\n다른 기능 묶음의 파일은 고치지 않는다. 맡은 화면을 docs/screens 그림과 비교해 같게 만들고 시험을 함께 쓴다.",
+                self.task(key, path, f"{self.data['order']['name']} 앱에서 「{row['title']}」만 완성한다. {row['work']}\n다른 기능 묶음의 파일은 고치지 않는다. 맡은 화면을 docs/screens 그림과 비교해 같게 만들고 시험을 함께 쓴다. 맡은 화면은 `{LAYOUT_TEST}`에도 넣는다.",
                           first if index % 2 == 0 else first[::-1], label=row["title"], check=self.committed(path))
             except Wait as wait:
                 waits.append(wait)
@@ -768,7 +795,7 @@ class Run:
 
     def change(self):
         name = self.data["order"]["approval"]
-        self.task("change", self.folder, f"대표님의 수정 요청(docs/revisions/{name}.md)을 {self.data['order']['name']} 앱에 반영한다. 요청한 것만 고치고 다른 화면과 기능은 그대로 둔다. 바뀐 동작의 시험을 함께 고친다.",
+        self.task("change", self.folder, f"대표님의 수정 요청(docs/revisions/{name}.md)을 {self.data['order']['name']} 앱에 반영한다. 요청한 것만 고치고 다른 화면과 기능은 그대로 둔다. 바뀐 동작의 시험을 함께 고친다. `{LAYOUT_TEST}`가 없으면 만들고 모든 화면을 넣는다.",
                   self.by_usage(), label="수정 요청 반영", check=self.committed(self.folder))
         self.to("test")
 
@@ -788,7 +815,9 @@ class Run:
         saved = {row["key"] for row in self.data["commits"]}
         empty = sum(name.startswith("fix-") and "result" in row and name not in saved for name, row in self.data["tasks"].items())
         if key not in self.data["tasks"] and self.data.get("fixes", 0) - min(empty, 2) >= FIXES:
-            raise Blocked(self.story(f"{FIXES}번 고쳐도 문제가 남음: {issue['text']}"))
+            with open(self.path.with_suffix(".log"), "a", encoding="utf-8") as log:
+                log.write(f"{self.now.isoformat()} 남은 문제 전체:\n{issue['text']}\n")
+            raise Blocked(self.story(f"자동 고침 {FIXES}번을 다 쓰고도 남은 문제: {issue['text']}"))
         misses = self.data.setdefault("misses", {}).setdefault(issue["kind"], {})
         if key not in self.data["tasks"]:
             self.data["fixes"] = self.data.get("fixes", 0) + 1
@@ -833,6 +862,8 @@ class Run:
 
         While that AI is at its usage limit and no other can do it, a new session of the same AI reviews, so the app
         does not stand still for days. The build record names maker and reviewer, and the final card says so."""
+        if self.data.get("reviewed"):
+            return self.recheck()
         head = git(self.folder, "rev-parse", "HEAD")
         makers = list(dict.fromkeys(row["agent"] for row in self.data["commits"]))
         findings, same = [], False
@@ -842,19 +873,6 @@ class Run:
             if seen.get("passed") and seen.get("last") == mine[-1]["to"]:
                 continue
 
-            def check(result, _):
-                if git(self.folder, "status", "--porcelain") or git(self.folder, "rev-parse", "HEAD") != head:
-                    git(self.folder, "reset", "-q", "--hard", head)
-                    git(self.folder, "clean", "-fdq")
-                    raise Retry("검토자가 소스를 바꿈")
-                rows, criteria = result.get("findings"), result.get("criteria")
-                if (result.get("verdict") not in ("pass", "fail") or not isinstance(rows, list) or not all(isinstance(row, str) for row in rows)
-                        or not isinstance(criteria, dict) or set(CRITERIA) - set(criteria) or result["verdict"] == "fail" and not rows):
-                    raise Retry("검토 결과 형식 오류")
-                weak = [key for key in CRITERIA if not isinstance(criteria[key], str) or len(criteria[key].strip()) < 10
-                        or "미확인" in criteria[key] and (criteria[key].strip().startswith("미확인") or not EVIDENCE.search(criteria[key]))]
-                if result["verdict"] == "pass" and weak:
-                    raise Retry("근거 없는 완성 기준: " + ", ".join(weak))
             ranges = "\n".join(f"- git diff {row['from'][:12]}..{row['to'][:12]} ({row['key']})" for row in mine)
             diff = self.folder / ".orca-work" / f"review-{maker}.diff"
             diff.parent.mkdir(exist_ok=True)
@@ -864,25 +882,80 @@ class Run:
             result = self.task(f"review-{maker}-{head[:10]}", self.folder,
                                f"너는 새 대화에서 이 코드를 처음 보는, 만들지 않은 검토자다. {AGENTS[maker]}가 만든 다음 변경을 검토한다. 소스는 고치지 않는다. 같은 변경을 .orca-work/{diff.name}에도 적어 두었다.\n{ranges}\n"
                                "화면을 docs/screens 그림·docs/design.json 규칙과 하나씩 비교하고, 시험이 실제 화면 상태를 확인하는지 본다. 사용자에게 영향을 주는 문제만 적는다. "
-                               "고칠 기회가 정해져 있으니 모든 화면·입력·글자 크기·실패 경우를 끝까지 보고 한 번에 모두 적는다. 같은 원인이 다른 화면에도 있으면 그 자리도 함께 적는다. "
-                               "출시를 막을 문제만 findings에 적고 하나라도 있으면 fail로 한다: 기능이 안 되거나 자료를 잃음, 버튼을 누를 수 없거나 화면을 벗어날 수 없음, 완성 기준·확정 화면과 다름, "
-                               "보통 글자 크기(xSmall~xxxLarge)에서 글자가 잘리거나 겹침, 손쉬운 사용 글자(AX1~AX5)에서 내용을 읽을 방법이 없음. "
-                               "그 밖의 것(손쉬운 사용 글자에서 줄바꿈이 어색함, 드문 값의 표기 차이 등)은 suggestions에 적고 이것만 있으면 pass로 한다. "
+                               "전체 검토는 이번 한 번뿐이고 다음에는 고친 부분만 본다. 모든 화면·입력·글자 크기·실패 경우를 끝까지 보고 한 번에 모두 적는다. 같은 원인이 다른 화면에도 있으면 그 자리도 함께 적는다. "
+                               + BLOCKING +
+                               f"글자 잘림·겹침은 `{LAYOUT_TEST}`가 이미 통과했으니 그 시험에 빠진 화면·자리가 없는지 본다. "
                                "확정한 화면에 보이는 기능은 기획서에 없어도 문제로 적지 않는다. 기록을 자동으로 지우는 기능이 있으면 대상·기한·끄기가 규칙대로인지 코드와 시험에서 꼭 확인한다. "
                                + self.before("review") +
                                "완성 기준마다 파일:줄 또는 시험 이름을 근거로 적는다(해당 없으면 「해당 없음: 이유」). "
                                "빌드와 시험은 맥 프로그램이 이 코드로 이미 돌려 모두 통과했다. 직접 돌리지 못한 것은 근거에 적지 않는다.",
-                               [*others, maker] if held else others, label="독립 검토", commit=False, check=check,
-                               shape='{"status": "done", "summary": "...", "verdict": "pass 또는 fail", "findings": ["파일:줄 문제와 고칠 방법"], "suggestions": ["파일:줄 나중에 다듬을 점"], "repeated": "true 또는 false", "criteria": {' + ", ".join(f'"{key}": "근거"' for key in CRITERIA) + "}}")
+                               [*others, maker] if held else others, label="독립 검토", commit=False, check=self.verdict(head, {}), level="high",
+                               shape=REVIEW_SHAPE)
             passed = result["verdict"] == "pass"
-            self.data["reviews"][maker] = {"passed": passed, "last": mine[-1]["to"], "reviewer": result["agent"], "criteria": result["criteria"], "suggestions": [str(row)[:600] for row in result.get("suggestions") or []][:20] if isinstance(result.get("suggestions"), list) else [], "summary": str(result.get("summary"))[:300]}
+            self.data["reviews"][maker] = {"passed": passed, "last": mine[-1]["to"], "reviewer": result["agent"], "criteria": result["criteria"], "suggestions": suggestions(result), "summary": str(result.get("summary"))[:300]}
             self.save()
             findings += [] if passed else result["findings"]
             same = same or not passed and str(result.get("repeated")).lower() != "false"
+        self.data.update(reviewed=head, open=findings)  # saved with the next phase
         if findings:
             self.problem("review", "독립 검토에서 찾은 문제:\n" + "\n".join(findings), same=same)
             return
         self.to("check")
+
+    def verdict(self, head, known):
+        """Accept a review only when it changed nothing and, to pass, names evidence for every criterion not yet proven."""
+        def check(result, _):
+            if git(self.folder, "status", "--porcelain") or git(self.folder, "rev-parse", "HEAD") != head:
+                git(self.folder, "reset", "-q", "--hard", head)
+                git(self.folder, "clean", "-fdq")
+                raise Retry("검토자가 소스를 바꿈")
+            rows, criteria = result.get("findings"), result.get("criteria")
+            if (result.get("verdict") not in ("pass", "fail") or not isinstance(rows, list) or not all(isinstance(row, str) for row in rows)
+                    or not isinstance(criteria, dict) or result["verdict"] == "fail" and not rows or not known and set(CRITERIA) - set(criteria)):
+                raise Retry("검토 결과 형식 오류")
+            left = weak({**known, **criteria})
+            if result["verdict"] == "pass" and left:
+                raise Retry("근거 없는 완성 기준: " + ", ".join(left))
+        return check
+
+    def recheck(self):
+        """After the one full review: only what it found and what changed since the last review."""
+        head, since = git(self.folder, "rev-parse", "HEAD"), self.data["reviewed"]
+        found, reviews = self.data.get("open") or [], self.data["reviews"]
+        if head == since and not found:
+            self.to("check")
+            return
+        newer = set(git(self.folder, "rev-list", f"{since}..{head}").split())
+        fixers = list(dict.fromkeys(row["agent"] for row in self.data["commits"] if row["to"] in newer))
+        known = {key: value for row in reviews.values() for key, value in row["criteria"].items()}
+        others = [agent for agent in ("codex", "claude", "antigravity") if agent not in fixers]
+        if all(self.limits.hold(agent, self.now, self.data.get("override", 0) > self.now.timestamp()) for agent in others if agent in PROVIDERS):
+            others += fixers
+        diff = self.folder / ".orca-work" / "review-again.diff"
+        diff.parent.mkdir(exist_ok=True)
+        diff.write_text(git(self.folder, "diff", "--no-ext-diff", f"{since}..{head}"), encoding="utf-8")
+        asked = ("지난 검토의 지적:\n" + "\n".join(found) if found else
+                 f"지난 검토는 통과했다. 그 뒤 다음 문제를 고치느라 바뀌었다:\n{(self.data.get('problem') or {}).get('text', '')}")
+        missing = f"아직 근거가 없는 완성 기준은 이번에 근거를 적는다: {', '.join(weak(known))}. " if weak(known) else ""
+        result = self.task(f"review-again-{head[:10]}", self.folder,
+                           f"너는 만들지 않은 검토자다. 전체 검토는 이미 끝났으니 다시 하지 않는다. 소스는 고치지 않는다.\n{asked}\n"
+                           f"확인할 것은 두 가지뿐이다: 위 지적이 고쳐졌는지, 그리고 직전 검토 뒤에 바뀐 부분(git diff {since[:12]}..{head[:12]}, .orca-work/{diff.name})이 새로 만든 막는 문제. "
+                           "바뀌지 않은 곳에서 새로 눈에 띈 것은 suggestions에만 적는다. " + BLOCKING + self.before("review") + missing +
+                           "criteria에는 이번 변경이 영향을 준 완성 기준만 파일:줄 또는 시험 이름을 근거로 적는다. 빌드와 시험은 맥 프로그램이 이 코드로 이미 돌려 모두 통과했다.",
+                           others, label="고친 부분 확인", commit=False, check=self.verdict(head, known), shape=REVIEW_SHAPE)
+        passed = result["verdict"] == "pass"
+        makers = dict.fromkeys(row["agent"] for row in self.data["commits"])
+        for maker in makers:
+            last = [row["to"] for row in self.data["commits"] if row["agent"] == maker][-1]
+            old = reviews.get(maker) or {"suggestions": []}
+            reviews[maker] = {**old, "passed": passed, "last": last, "criteria": {**known, **result["criteria"]},
+                              "reviewer": result["agent"] if maker in fixers else old.get("reviewer", result["agent"]),
+                              "suggestions": [*old["suggestions"], *suggestions(result)][-20:], "summary": str(result.get("summary"))[:300]}
+        self.data.update(reviewed=head, open=[] if passed else result["findings"])
+        if passed:
+            self.to("check")
+        else:
+            self.problem("review", "고친 부분 확인에서 남은 문제:\n" + "\n".join(result["findings"]), same=str(result.get("repeated")).lower() != "false")
 
     def check(self):
         """Store criteria that can be read from the files. The rest came with evidence from the reviewers."""

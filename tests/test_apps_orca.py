@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from core import apps_guard, apps_orca, apps_work as work
+from core import apps_guard, apps_orca, apps_runners, apps_work as work
 from core.apps_design_render import render
 from core.apps_mac_exchange import digest, read_json, write_json
 from core.apps_mac_runner import TrialRunner
@@ -69,6 +69,7 @@ class Orca:
     """Behaves like the Orca CLI wrapper, with workers the test plays itself."""
 
     def __init__(self):
+        self.levels = []
         self.up, self.jobs, self.live, self.added, self.notes, self.halted = True, [], {}, [], {}, []
         self.slow = False  # a closed terminal whose worker has not ended yet
 
@@ -100,10 +101,11 @@ class Orca:
         if not self.slow:
             self.live.pop(str(path), None)
 
-    def launch(self, agent, path, prompt, nonce, signal, title):
+    def launch(self, agent, path, prompt, nonce, signal, title, level):
         assert not self.working(path), "two workers in one folder"
         assert str(signal) in prompt and nonce in signal.name
         self.jobs.append((agent, Path(path), prompt))
+        self.levels.append(level)
         self.live[str(path)] = "working"
 
 
@@ -125,7 +127,7 @@ class Tools:
     def test(self, folder):
         self.runs += 1
         failures = self.broken.pop(0) if self.broken else []
-        passed = [name for name in apps_orca.REQUIRED if name not in failures]
+        passed = [name for name in (*apps_orca.REQUIRED, apps_orca.LAYOUT_TEST) if name not in failures]
         return {"passed": passed, "failures": failures, "ok": not failures, "errors": []}
 
     def simulate(self, folder, app, name, numbers, out):
@@ -218,6 +220,7 @@ class World:
         if "만들지 않은 검토자" in prompt:
             result.setdefault("verdict", "pass")
             result.setdefault("findings", [])
+            result.setdefault("repeated", "true")
             result.setdefault("criteria", {key: "Sources/InstallApp/App.swift:1 확인" for key in apps_orca.CRITERIA})
         if "만들지 않은 화면 검사자" in prompt:
             result.setdefault("verdict", "pass")
@@ -635,7 +638,7 @@ def test_many_different_problems_still_stop_at_the_limit_of_repairs(world, monke
     world.server.mac = "run"
     world.publish()
     world.run(until=lambda: world.status()["state"] == "blocked")
-    assert "2번 고쳐도 문제가 남음" in world.status()["problem"]
+    assert "2번을 다 쓰고도 남은 문제: 실패한 시험: testSaveShowsOnScreen" in world.status()["problem"]
 
 
 def test_each_commit_belongs_to_the_ai_that_made_it(world):
@@ -1098,3 +1101,58 @@ def test_a_mac_that_stopped_answering_is_shown_as_switched_off_until_it_returns(
     assert work.board(world.mailbox, world.now)[0]["detail"] == world.status()["detail"]
     world.step()
     assert "꺼져" not in world.status()["detail"]
+
+
+def reviews(world):
+    return [(agent, prompt, level) for (agent, _, prompt), level in zip(world.orca.jobs, world.orca.levels) if "만들지 않은 검토자" in prompt]
+
+
+def test_the_whole_app_is_reviewed_once_and_then_only_what_was_repaired(world):
+    world.server.mac = "run"
+    world.publish()
+    world.run(until=lambda: phase(world) == "review" and reviews(world))
+    full = len(reviews(world))
+    world.finish(verdict="fail", findings=["Settings.swift:3 저장 결과가 보이지 않음"])
+    world.run()
+    rows = reviews(world)
+    again = [prompt for _, prompt, _ in rows if "전체 검토는 이미 끝났으니" in prompt]
+    assert len(again) == 1 and "저장 결과가 보이지 않음" in again[0] and "git diff" in again[0]
+    # one full review for each AI that made something, and no second full review
+    assert len(rows) - len(again) <= 2 and len(rows) >= full + 1
+    assert [level for _, prompt, level in rows if "전체 검토는 이미 끝났으니" in prompt] == ["light"]
+
+
+def test_the_high_model_is_for_the_plan_the_skeleton_and_the_full_review(world):
+    world.server.mac = "run"
+    world.publish()
+    world.run()
+    for (_, _, prompt), level in zip(world.orca.jobs, world.orca.levels):
+        high = "작업을 나눈다" in prompt or "뼈대를 만든다" in prompt or "이 코드를 처음 보는" in prompt
+        assert level == ("high" if high else "light"), prompt[:80]
+
+
+def test_a_repair_of_the_same_problem_by_the_same_ai_uses_the_high_model_once(world):
+    world.server.mac = "run"
+    world.tools.broken = [["testSaveShowsOnScreen"]] * 3
+    world.publish()
+    world.run()
+    fixes = [level for (_, _, prompt), level in zip(world.orca.jobs, world.orca.levels) if "문제를 고친다" in prompt]
+    assert fixes == ["light", "high", "light"]  # then the other AI, again starting light
+
+
+def test_text_that_does_not_fit_is_caught_by_a_required_test(world):
+    world.server.mac = "run"
+    world.publish()
+    world.run(until=lambda: phase(world) == "skeleton")
+    folder = world.root / "sample"
+    assert apps_orca.LAYOUT_TEST in apps_orca.required(folder) and "320·375·390·440" in (folder / "docs/RULES.md").read_text()
+    (folder / "docs/RULES.md").write_text("an app made before the rule")
+    assert apps_orca.LAYOUT_TEST not in apps_orca.required(folder)
+
+
+def test_each_level_takes_its_model_from_the_settings(tmp_path):
+    assert apps_runners.levels(None)["light"]["claude"] == {"model": "sonnet"}
+    chosen = apps_runners.levels({"light": {"claude": {"model": "haiku"}}})
+    assert (chosen["light"]["claude"], chosen["high"]["claude"]) == ({"model": "haiku"}, {"model": "opus"})
+    flat = apps_runners.levels({"claude": {"model": "one"}})
+    assert flat["light"]["claude"] == flat["high"]["claude"] == {"model": "one"}

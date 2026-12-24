@@ -112,11 +112,18 @@ made this decision on this exact text. Add both entries to `apps` in the local r
   "runner": "direct",
   "limits_tool": "/absolute/path/to/read-apps-limits",
   "timeout": 900,
-  "models": {"claude": {"model": "sonnet", "effort": "medium"}}
+  "models": {"high": {"claude": {"model": "opus"}}, "light": {"claude": {"model": "sonnet"}}}
 }
 ```
 
-`models` is optional. `root` holds one folder per app and must not be the home folder itself. Signed install files
+`models` is optional and overrides the defaults per AI: `high` (Claude `opus`, Codex effort `high`) plans the work,
+lays the skeleton and reviews the whole app once; `light` (Claude `sonnet`, Codex effort `medium`) does everything
+else and moves to `high` for one try after it failed at the same problem. A flat `{"claude": {...}}` applies to both.
+
+The whole app is reviewed once per bundle; later reviews look only at the earlier findings and the diff since the
+last review. Text clipping is caught before the review by the required test `testLayoutFitsAllSizes`, which the
+workers write: it computes sizes from the app's own type table, so it is not a rendering on an iPhone.
+After three repairs that changed something, the owner is asked with the remaining problem. `root` holds one folder per app and must not be the home folder itself. Signed install files
 need the existing `APPS_IOS_DEVELOPMENT_TEAM`. Remove the two entries to stop pickups.
 
 `runner` picks where a worker runs (`core/apps_runners.py`); the default is `direct`.

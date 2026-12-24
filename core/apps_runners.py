@@ -54,11 +54,24 @@ def repo_git(folder, *args):
                           capture_output=True, text=True, timeout=120)
 
 
+# Which model does what: `high` plans, lays the skeleton and reviews the whole app once; `light` does the rest and moves
+# up after it failed. The setting `models` changes either level per AI; a flat {ai: {...}} applies to both.
+MODELS = {"high": {"claude": {"model": "opus"}, "codex": {"effort": "high"}},
+          "light": {"claude": {"model": "sonnet"}, "codex": {"effort": "medium"}}}
+
+
+def levels(models):
+    models = models or {}
+    if not models.keys() & MODELS.keys():
+        models = {level: models for level in MODELS}
+    return {level: {**rows, **models.get(level, {})} for level, rows in MODELS.items()}
+
+
 class Workers:
     """What every runner shares: the job file, the lock that shows a worker lives, and its end note."""
 
     def __init__(self, state, models=None):
-        self.state, self.models = Path(state), models or {}
+        self.state, self.models = Path(state), levels(models)
 
     def available(self):
         return True
@@ -109,7 +122,7 @@ class Workers:
         """Ask the worker to end between two commands."""
         self.file(path, f"{nonce}.stop").touch(mode=0o600)
 
-    def job(self, agent, path, prompt, nonce, answer):
+    def job(self, agent, path, prompt, nonce, answer, level):
         """Write what the worker must do and return the command that starts it."""
         job = self.file(path, "job")
         for old in job.parent.glob(f"{job.stem}.*"):
@@ -117,7 +130,7 @@ class Workers:
                 old.unlink()
         write_json(job, {"agent": agent, "path": str(path), "prompt": prompt, "signal": str(answer), "lock": str(self.file(path, "lock")),
                          "stop": str(self.file(path, f"{nonce}.stop")), "ended": str(self.file(path, f"{nonce}.end")),
-                         "ai": str(self.file(path, "ai")), "receiver": receiver(), **self.models.get(agent, {})})
+                         "ai": str(self.file(path, "ai")), "receiver": receiver(), **self.models[level].get(agent, {})})
         return [sys.executable, str(WORKER), str(job)]
 
 
@@ -147,12 +160,12 @@ class Direct(Workers):
                     pass
         self.working(path)  # also ends an AI that outlived its worker
 
-    def launch(self, agent, path, prompt, nonce, answer, title):
-        command = self.job(agent, path, prompt, nonce, answer)
+    def launch(self, agent, path, prompt, nonce, answer, title, level="light"):
+        command = self.job(agent, path, prompt, nonce, answer, level)
         logs = self.state / "apps-dev" / "logs"
         logs.mkdir(mode=0o700, parents=True, exist_ok=True)
         with open(logs / f"{Path(path).name}-{answer.stem}.log", "ab") as log:
-            log.write(f"{title} · {agent}\n".encode())
+            log.write(f"{title} · {agent} · {level}\n".encode())
             log.flush()
             subprocess.Popen(command, cwd=path, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                              start_new_session=True, env={**os.environ, "PYTHONUTF8": "1"})
@@ -195,9 +208,9 @@ class Orca(Workers):
         """Close every terminal in this workspace, so a new worker never works beside an old one."""
         self.call("terminal", "close", "--worktree", f"path:{path}", "--all")
 
-    def launch(self, agent, path, prompt, nonce, answer, title):
+    def launch(self, agent, path, prompt, nonce, answer, title, level="light"):
         """Not `orca agent launch`: that starts every AI with its permission checks off."""
-        command = shlex.join(self.job(agent, path, prompt, nonce, answer))
+        command = shlex.join(self.job(agent, path, prompt, nonce, answer, level))
         self.call("terminal", "create", "--worktree", f"path:{path}", "--title", title[:60], "--command", command, timeout=120)
 
 
