@@ -47,6 +47,7 @@ CRITERIA = {
     "privacy": "개인정보 처리방침, PrivacyInfo.xcprivacy, 권한 설명이 실제 동작과 같다",
     "release_ready": "견본 자료·미완성 문구·멈추는 버튼·비공개 API가 없다",
 }
+EVIDENCE = re.compile(r"\.swift:\d+|\btest[A-Z]\w+")  # a place in the source or a test by name
 TWO = 2                              # the same problem twice on one AI -> the other AI
 PARALLEL = 2                         # feature workers at once (16 GB Mac)
 GRACE = timedelta(minutes=4)         # a launched worker may need this long to take its lock
@@ -847,7 +848,8 @@ class Run:
                 if (result.get("verdict") not in ("pass", "fail") or not isinstance(rows, list) or not all(isinstance(row, str) for row in rows)
                         or not isinstance(criteria, dict) or set(CRITERIA) - set(criteria) or result["verdict"] == "fail" and not rows):
                     raise Retry("검토 결과 형식 오류")
-                weak = [key for key in CRITERIA if not isinstance(criteria[key], str) or len(criteria[key].strip()) < 10 or "미확인" in criteria[key]]
+                weak = [key for key in CRITERIA if not isinstance(criteria[key], str) or len(criteria[key].strip()) < 10
+                        or "미확인" in criteria[key] and (criteria[key].strip().startswith("미확인") or not EVIDENCE.search(criteria[key]))]
                 if result["verdict"] == "pass" and weak:
                     raise Retry("근거 없는 완성 기준: " + ", ".join(weak))
             ranges = "\n".join(f"- git diff {row['from'][:12]}..{row['to'][:12]} ({row['key']})" for row in mine)
@@ -860,7 +862,8 @@ class Run:
                                f"너는 새 대화에서 이 코드를 처음 보는, 만들지 않은 검토자다. {AGENTS[maker]}가 만든 다음 변경을 검토한다. 소스는 고치지 않는다. 같은 변경을 .orca-work/{diff.name}에도 적어 두었다.\n{ranges}\n"
                                "화면을 docs/screens 그림·docs/design.json 규칙과 하나씩 비교하고, 시험이 실제 화면 상태를 확인하는지 본다. 사용자에게 영향을 주는 문제만 적는다. "
                                "확정한 화면에 보이는 기능은 기획서에 없어도 문제로 적지 않는다. 기록을 자동으로 지우는 기능이 있으면 대상·기한·끄기가 규칙대로인지 코드와 시험에서 꼭 확인한다. "
-                               "완성 기준마다 파일:줄 또는 시험 이름을 근거로 적는다(해당 없으면 「해당 없음: 이유」).",
+                               "완성 기준마다 파일:줄 또는 시험 이름을 근거로 적는다(해당 없으면 「해당 없음: 이유」). "
+                               "빌드와 시험은 맥 프로그램이 이 코드로 이미 돌려 모두 통과했다. 직접 돌리지 못한 것은 근거에 적지 않는다.",
                                [*others, maker] if held else others, label="독립 검토", commit=False, check=check,
                                shape='{"status": "done", "summary": "...", "verdict": "pass 또는 fail", "findings": ["파일:줄 문제와 고칠 방법"], "criteria": {' + ", ".join(f'"{key}": "근거"' for key in CRITERIA) + "}}")
             passed = result["verdict"] == "pass"

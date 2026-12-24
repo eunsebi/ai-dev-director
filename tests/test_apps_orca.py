@@ -909,3 +909,17 @@ def test_every_review_finding_reaches_the_worker(world):
     world.played = len(world.orca.jobs)
     world.run(until=lambda: "앱의 문제를 고친다" in world.orca.jobs[-1][2])
     assert "App.swift:0 " in world.orca.jobs[-1][2] and "App.swift:11 " in world.orca.jobs[-1][2]
+
+
+@pytest.mark.parametrize("text, launches", [("App.swift:1 확인, testReleaseIcon(swift test 직접 실행은 미확인)", 0), ("미확인 · App.swift:1", 1), ("설정 화면은 아직 미확인 상태임", 1)])
+def test_a_review_with_evidence_is_kept_even_if_the_reviewer_could_not_run_tests(world, text, launches):
+    """Reported 2026-12-24: a read-only reviewer named files and tests, and one honest word threw the whole review away."""
+    world.publish()
+    world.server.mac = "run"
+    world.run(until=lambda: "만들지 않은 검토자" in (world.orca.jobs or [("", "", "")])[-1][2])
+    job, before = world.orca.jobs[-1], len(world.orca.jobs)
+    assert "이미 돌려 모두 통과" in job[2]
+    world.finish(verdict="pass", criteria={**{key: "Sources/InstallApp/App.swift:1 확인" for key in apps_orca.CRITERIA}, "release_ready": text})
+    world.step()
+    again = [row for row in world.orca.jobs[before:] if "release_ready" in row[2] and "지난번 실패 이유" in row[2]]
+    assert len(again) == launches
