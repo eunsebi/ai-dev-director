@@ -127,6 +127,15 @@ class Tools:
         passed = [name for name in apps_orca.REQUIRED if name not in failures]
         return {"passed": passed, "failures": failures, "ok": not failures, "errors": []}
 
+    def simulate(self, folder, app, name, numbers, out):
+        self.opened = getattr(self, "opened", 0) + 1
+        if getattr(self, "simulator", None):
+            return self.simulator.pop(0)
+        out.mkdir(parents=True, exist_ok=True)
+        for number in ("first", *numbers):
+            (out / f"{number}.png").write_bytes(PNG)
+        return {"shots": numbers}
+
     def build(self, folder, app, bundle, name):
         assert name == "물준날"  # the Home Screen name
         self.builds += 1
@@ -208,6 +217,10 @@ class World:
             result.setdefault("verdict", "pass")
             result.setdefault("findings", [])
             result.setdefault("criteria", {key: "Sources/InstallApp/App.swift:1 확인" for key in apps_orca.CRITERIA})
+        if "만들지 않은 화면 검사자" in prompt:
+            result.setdefault("verdict", "pass")
+            result.setdefault("findings", [])
+            result.setdefault("screens", {"first": "시작", "01": "오늘 목록"})
         signal.write_text(json.dumps({"status": "done", "summary": "완료", **result}, ensure_ascii=False))
         self.orca.live[str(path)] = "done"
 
@@ -768,7 +781,7 @@ def test_the_board_gets_one_short_message_per_change_and_a_refusal_is_repeated(w
     world.step()
     assert len(sent) == 1 and sent[0][0] == "apps_progress"  # refused once, then repeated in the same run
     row, = sent[0][1]["apps"]
-    assert (row["app"], row["name"], row["index"], row["total"], row["agent"], row["next"]) == ("sample", "물준날", 1, 8, "Claude", "뼈대")
+    assert (row["app"], row["name"], row["index"], row["total"], row["agent"], row["next"]) == ("sample", "물준날", 1, 9, "Claude", "뼈대")
     world.step()
     world.step()
     count = len(sent)
@@ -817,3 +830,54 @@ def test_the_confirmed_screens_win_over_the_plan(world, monkeypatch):
     world.run()
     assert set(apps_orca.AUTO_TESTS) <= set(world.status()["build"]["tests"])
     assert any("확정한 화면에 보이는 기능은 기획서에 없어도" in prompt for _, _, prompt in world.orca.jobs)
+
+
+def test_the_app_is_opened_and_compared_before_the_install_file(world):
+    world.server.mac = "run"
+    world.publish()
+    world.tools.simulator = [{"error": "simctl bootstatus 실패", "app": False}, {"error": "시뮬레이터에서 앱이 바로 꺼짐", "detail": "01", "app": True}]
+    world.run(until=lambda: "시뮬레이터 준비 다시" in world.status().get("detail", ""))
+    assert world.tools.builds == 0
+    world.run(until=lambda: phase(world) == "fix")
+    assert "앱이 바로 꺼짐: 01" in world.orca.jobs[-1][2]
+    # A screen that differs goes back to a worker, and the app is opened again after the repair.
+    world.run(until=lambda: "화면 검사자" in world.orca.jobs[-1][2])
+    world.finish(verdict="fail", findings=["01: 추가 버튼이 없음"])
+    world.step()
+    assert phase(world) == "fix" and "추가 버튼이 없음" in world.orca.jobs[-1][2] and world.tools.builds == 0
+    opened = world.tools.opened
+    world.run()
+    data = read_json(world.state / "apps-dev/sample.json")
+    assert world.tools.opened == opened + 1 and world.tools.builds == 1
+    assert data["simulator"]["commit"] == data["build"]["commit"] and (Path(data["simulator"]["path"]) / "01.png").is_file()
+
+
+def test_the_simulator_run_makes_and_removes_only_its_own_device(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from core import apps_simulator
+    from core.apps_ios_runner import BuildError
+    monkeypatch.setattr(apps_simulator, "integrate", lambda *a: tmp_path / "x")
+    monkeypatch.setattr(apps_simulator, "fix_manifest", lambda *a: None)
+    source = tmp_path / "source"
+    (source / "Sources").mkdir(parents=True)
+    (source / "derived/Build/Products/Release-iphonesimulator/InstallApp.app").mkdir(parents=True)
+    calls = []
+    devices = {"devices": {"iOS": [{"name": "PaperDock 검증", "udid": "OWNER"}, {"name": "paperCode Apps app-old", "udid": "LEFT"}]}}
+    kinds = {"runtimes": [{"identifier": "com.apple.CoreSimulator.SimRuntime.iOS-27-0", "version": "27.0", "isAvailable": True, "supportedDeviceTypes": [{"name": "iPhone 17e", "identifier": "17e"}]},
+                          {"identifier": "com.apple.CoreSimulator.SimRuntime.iOS-9-0", "version": "9.0", "isAvailable": True, "supportedDeviceTypes": []}]}
+
+    def tool(argv, *_):
+        calls.append(argv)
+        text = json.dumps(devices if "devices" in argv else kinds) if "-j" in argv else "NEW\n" if "create" in argv else "app.papercode.sample: 42\n"
+        return SimpleNamespace(exit_code=0, stdout=text, stderr="")
+    options = {"tool": tool, "sleep": lambda _: None}
+    apps_simulator.show(source, "sample", "물준날", ["01"], tmp_path / "out", 60, running=lambda pid: pid == 42, **options)
+    assert [row[-1] for row in calls if "delete" in row] == ["LEFT", "NEW"]
+    assert any("-approvedScreen" in row and "01" in row for row in calls)
+    calls.clear()
+    with pytest.raises(BuildError, match="바로 꺼짐"):
+        apps_simulator.show(source, "sample", "물준날", ["01"], tmp_path / "out", 60, running=lambda _: False, **options)
+    assert calls[-1][-2:] == ["delete", "NEW"]
+    (source / "Sources/A.swift").write_text('let path = "/Users/someone/file"')
+    with pytest.raises(BuildError, match="앱 밖"):
+        apps_simulator.show(source, "sample", "물준날", ["01"], tmp_path / "out", 60, **options)
