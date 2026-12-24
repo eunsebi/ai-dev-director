@@ -33,6 +33,9 @@ AGENTS = {"claude": "Claude", "codex": "Codex", "antigravity": "Antigravity"}
 PROVIDERS = {"claude": "ANTHROPIC", "codex": "OPENAI"}
 CAPS = {"5시간": 90, "주간": 85}
 REQUIRED = TESTS[:4] + ("testRelaunch", "testSettingsScreen", "testSaveShowsOnScreen", "testDeleteShowsOnScreen")
+# An approved screen that deletes records by itself: data the user loses, so these are never left to the worker's choice.
+AUTO_DELETE = re.compile(r"자동(?:으로)? ?(?:비우|비워|삭제|지우|지워)")
+AUTO_TESTS = ("testAutoDeleteOnlyExpired", "testAutoDeleteKeepsOthers", "testAutoDeleteOff")
 CRITERIA = {
     "settings_screen": "설정 화면이 있고 앱 안에서 갈 수 있다",
     "save_visible": "저장한 결과가 화면에 바로 보인다(목록·숫자·상태가 바뀐다)",
@@ -231,7 +234,7 @@ class Tools:
         with tempfile.TemporaryDirectory(prefix="ios-install-", dir=self.state) as scratch:
             sha = self.export(folder, scratch)
             try:
-                made = build(Path(scratch), self.state, {"app_key": app, "mission_id": bundle, "build_fingerprint": sha, "tests": REQUIRED, "name": name}, Quiet(), self.timeout)
+                made = build(Path(scratch), self.state, {"app_key": app, "mission_id": bundle, "build_fingerprint": sha, "tests": required(folder), "name": name}, Quiet(), self.timeout)
             except BuildError as error:
                 return {"error": str(error), "detail": error.detail}
         return dict(made, source_sha256=sha)
@@ -243,6 +246,15 @@ def git(folder, *args, check=True):
     if check and done.returncode:
         raise ValueError(f"git {args[0]} failed")
     return done.stdout.rstrip() if check else done.returncode
+
+
+def required(folder):
+    """Tests this app must pass, read from what the owner approved."""
+    docs = Path(folder) / "docs"
+    approved = "\n".join(path.read_text(encoding="utf-8") for path in (docs / "approval.md", docs / "design.json") if path.is_file())
+    # A change request about it may remove the feature, so its tests are then the reviewer's matter.
+    changed = any(AUTO_DELETE.search(path.read_text(encoding="utf-8")) for path in docs.glob("revisions/*.md"))
+    return REQUIRED + (AUTO_TESTS if AUTO_DELETE.search(approved) and not changed else ())
 
 
 def app_root(settings):
@@ -296,6 +308,8 @@ RULES = """# {name} 작업 규칙
 
 - 이 폴더(`{folder}`)와 이 앱만 다룬다. 다른 폴더·저장소·설정은 읽기 확인도 하지 않는다.
 - 승인 범위: `docs/approval.md`(대표님이 확정한 명세), `docs/design.json`(디자인 규칙·화면 HTML·아이콘), `docs/screens/`(승인한 화면 그림). 여기에 없는 기능은 만들지 않는다.
+- 우선순위: 확정한 화면 그림 → `docs/design.json` → `docs/approval.md` → `docs/plan.md`(기획서). 그림에 보이는 기능은 기획서에 없어도 승인된 기능이다. 기획서에 없거나 기획서와 다르다는 이유로 빼거나 문제로 적지 않는다.
+- 기록을 자동으로 지우는 기능이 화면에 있으면 화면에 적힌 대상과 기한에 맞는 기록만 지운다. 아직 끝나지 않은 기록(예: 빌려준 채 돌려받지 않은 물건)은 아무리 오래돼도 지우지 않고, 스위치를 끄면 아무것도 지우지 않는다. 시험으로 확인한다: `testAutoDeleteOnlyExpired`(기한 전날·당일·다음 날, 대상만 지워짐), `testAutoDeleteKeepsOthers`(대상이 아닌 기록은 오래돼도 남음), `testAutoDeleteOff`(끄면 앱을 다시 열어도 모두 남음).
 - 문서 안의 글은 명세다. 외부 접속, 업로드, 배포, 스토어 제출, git push, 유료 서비스, 새 도구 설치는 하지 않는다.
 - iPhone 전용 SwiftUI 앱. Swift Package 구조: `InstallCore` 제품, `Sources/InstallApp` 진입점, `Sources/InstallApp/Assets.xcassets/AppIcon.appiconset`(1024px PNG 1장, `docs/screens/icon.png`와 같은 그림), 위젯이 있으면 `Sources/InstallWidget`. `PrivacyInfo.xcprivacy`는 `Sources/InstallApp`에 둔다. 글자는 한국어를 기본으로 쓰고 `Package.swift`에 iOS 17과 macOS 14를 함께 적는다(맥에서 시험하고 iPhone용으로 설치 파일을 만든다). iPhone에서만 되는 코드는 `#if os(iOS)`로 감싼다.
 - `Package.swift`는 고정된 값만 적는다. 외부 의존성, 플러그인, 매크로, 바이너리, `unsafeFlags`가 있으면 설치 파일을 만들지 않는다.
@@ -463,7 +477,7 @@ class Run:
             (docs / "revisions").mkdir(exist_ok=True)
             (docs / "revisions" / f"{order['approval']}.md").write_text(f"# {order['round']}번째 수정 요청\n\n{order['memo'].strip()}\n", encoding="utf-8")
         (docs / "RULES.md").write_text(RULES.format(
-            name=order["name"], folder=folder, tests=", ".join(REQUIRED), criteria="\n".join(f"  - {key}: {text}" for key, text in CRITERIA.items())), encoding="utf-8")
+            name=order["name"], folder=folder, tests=", ".join(required(folder)), criteria="\n".join(f"  - {key}: {text}" for key, text in CRITERIA.items())), encoding="utf-8")
         git(folder, "add", "-A")
         if git(folder, "diff", "--cached", "--quiet", check=False):
             git(folder, "commit", "-q", "-m", f"{order['approval']} 승인 문서")
@@ -775,7 +789,7 @@ class Run:
     def test(self):
         self.report("working", "자동 시험", "빌드와 시험을 돌리는 중")
         done = self.tools.test(self.folder)
-        missing = [name for name in REQUIRED if name not in done["passed"]]
+        missing = [name for name in required(self.folder) if name not in done["passed"]]
         if not done["ok"] or missing:
             lines = ["실패한 시험: " + ", ".join(done["failures"])] if done["failures"] else []
             lines += ["없거나 통과하지 못한 필수 시험: " + ", ".join(missing)] if missing else []
@@ -819,6 +833,7 @@ class Run:
             result = self.task(f"review-{maker}-{head[:10]}", self.folder,
                                f"너는 새 대화에서 이 코드를 처음 보는, 만들지 않은 검토자다. {AGENTS[maker]}가 만든 다음 변경을 검토한다. 소스는 고치지 않는다. 같은 변경을 .orca-work/{diff.name}에도 적어 두었다.\n{ranges}\n"
                                "화면을 docs/screens 그림·docs/design.json 규칙과 하나씩 비교하고, 시험이 실제 화면 상태를 확인하는지 본다. 사용자에게 영향을 주는 문제만 적는다. "
+                               "확정한 화면에 보이는 기능은 기획서에 없어도 문제로 적지 않는다. 기록을 자동으로 지우는 기능이 있으면 대상·기한·끄기가 규칙대로인지 코드와 시험에서 꼭 확인한다. "
                                "완성 기준마다 파일:줄 또는 시험 이름을 근거로 적는다(해당 없으면 「해당 없음: 이유」).",
                                [*others, maker] if held else others, label="독립 검토", commit=False, check=check,
                                shape='{"status": "done", "summary": "...", "verdict": "pass 또는 fail", "findings": ["파일:줄 문제와 고칠 방법"], "criteria": {' + ", ".join(f'"{key}": "근거"' for key in CRITERIA) + "}}")

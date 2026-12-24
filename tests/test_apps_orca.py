@@ -789,3 +789,31 @@ def test_the_real_wrapper_never_uses_the_permission_free_launch(tmp_path):
     assert args.startswith("terminal\ncreate") and "apps_worker.py" in args and "글" not in args
     job = read_json(orca.file(tmp_path, "job"))
     assert (job["model"], job["agent"]) == ("light", "codex") and not orca.working(tmp_path) and orca.ended(tmp_path, "abc") is None
+
+
+def test_a_screen_that_deletes_records_by_itself_needs_its_own_tests(world, tmp_path):
+    docs = tmp_path / "one/docs"
+    (docs / "revisions").mkdir(parents=True)
+    (docs / "approval.md").write_text("설정 화면", encoding="utf-8")
+    assert apps_orca.required(tmp_path / "one") == apps_orca.REQUIRED
+    (docs / "design.json").write_text("90일 지난 기록 자동 비우기", encoding="utf-8")
+    assert apps_orca.required(tmp_path / "one") == apps_orca.REQUIRED + apps_orca.AUTO_TESTS
+    # The owner asked to take it out: its tests can no longer be demanded.
+    (docs / "revisions/A-1.md").write_text("자동 비우기를 빼 줘", encoding="utf-8")
+    assert apps_orca.required(tmp_path / "one") == apps_orca.REQUIRED
+
+
+def test_the_confirmed_screens_win_over_the_plan(world, monkeypatch):
+    pack = json.dumps({"app": "물준날", "screens": ["90일이 지난 기록은 자동으로 비워져요"]}, ensure_ascii=False).encode()
+    text = DESIGN.replace(digest(PACK), digest(pack))
+    world.server.mac = "run"
+    world.server.decide("A-20261224-001", text, "confirm")
+    world.publish(order={"approval_sha256": digest(text.encode()), "design_sha256": digest(text.encode())}, **{"approval.md": text.encode(), "design.json": pack})
+    world.run(until=lambda: phase(world) == "fix")
+    rules = (world.root / "sample/docs/RULES.md").read_text()
+    assert "기획서에 없어도 승인된 기능" in rules and all(name in rules for name in apps_orca.AUTO_TESTS)
+    assert "testAutoDeleteOff" in world.orca.jobs[-1][2]  # the usual tests alone are not enough
+    monkeypatch.setattr(apps_orca, "REQUIRED", apps_orca.REQUIRED + apps_orca.AUTO_TESTS)  # the worker adds them
+    world.run()
+    assert set(apps_orca.AUTO_TESTS) <= set(world.status()["build"]["tests"])
+    assert any("확정한 화면에 보이는 기능은 기획서에 없어도" in prompt for _, _, prompt in world.orca.jobs)
