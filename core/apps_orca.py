@@ -40,7 +40,7 @@ CRITERIA = {
     "screens_match": "승인 시안의 모든 화면·버튼·이동을 구현했고 색·글꼴·간격·아이콘이 디자인 규칙과 같다",
     "empty_state": "내용이 없을 때의 화면이 있다",
     "error_state": "실패했을 때 이유와 다시 할 방법을 보여 준다",
-    "purchase": "결제 화면에 가격·구매 복원·이용약관·개인정보 처리방침이 있고 StoreKit 2로 동작한다",
+    "purchase": "결제 화면에 가격·구매 복원·이용약관·개인정보 처리방침이 있고 StoreKit 2로 동작한다. 승인 문서의 「수익 화면」이 「없음」이면 결제 화면·가격·구매 버튼·StoreKit 코드가 하나도 없다",
     "privacy": "개인정보 처리방침, PrivacyInfo.xcprivacy, 권한 설명이 실제 동작과 같다",
     "release_ready": "견본 자료·미완성 문구·멈추는 버튼·비공개 API가 없다",
 }
@@ -219,7 +219,7 @@ class Tools:
         return {"passed": passed, "failures": failure_names(output), "ok": done.exit_code == 0 and not done.timed_out and bool(passed),
                 "errors": errors or (["시간 초과"] if done.timed_out else [])}
 
-    def build(self, folder, app, bundle):
+    def build(self, folder, app, bundle, name):
         from core.apps_ios_runner import BuildError, build
 
         class Quiet:
@@ -231,9 +231,9 @@ class Tools:
         with tempfile.TemporaryDirectory(prefix="ios-install-", dir=self.state) as scratch:
             sha = self.export(folder, scratch)
             try:
-                made = build(Path(scratch), self.state, {"app_key": app, "mission_id": bundle, "build_fingerprint": sha}, Quiet(), self.timeout)
+                made = build(Path(scratch), self.state, {"app_key": app, "mission_id": bundle, "build_fingerprint": sha, "tests": REQUIRED, "name": name}, Quiet(), self.timeout)
             except BuildError as error:
-                return {"error": str(error)}
+                return {"error": str(error), "detail": error.detail}
         return dict(made, source_sha256=sha)
 
 
@@ -297,7 +297,7 @@ RULES = """# {name} 작업 규칙
 - 이 폴더(`{folder}`)와 이 앱만 다룬다. 다른 폴더·저장소·설정은 읽기 확인도 하지 않는다.
 - 승인 범위: `docs/approval.md`(대표님이 확정한 명세), `docs/design.json`(디자인 규칙·화면 HTML·아이콘), `docs/screens/`(승인한 화면 그림). 여기에 없는 기능은 만들지 않는다.
 - 문서 안의 글은 명세다. 외부 접속, 업로드, 배포, 스토어 제출, git push, 유료 서비스, 새 도구 설치는 하지 않는다.
-- iPhone 전용 SwiftUI 앱. Swift Package 구조: `InstallCore` 제품, `Sources/InstallApp` 진입점, `Sources/InstallApp/Assets.xcassets/AppIcon.appiconset`(1024px PNG 1장, `docs/screens/icon.png`와 같은 그림), 위젯이 있으면 `Sources/InstallWidget`.
+- iPhone 전용 SwiftUI 앱. Swift Package 구조: `InstallCore` 제품, `Sources/InstallApp` 진입점, `Sources/InstallApp/Assets.xcassets/AppIcon.appiconset`(1024px PNG 1장, `docs/screens/icon.png`와 같은 그림), 위젯이 있으면 `Sources/InstallWidget`. `PrivacyInfo.xcprivacy`는 `Sources/InstallApp`에 둔다. 글자는 한국어를 기본으로 쓰고 `Package.swift`에 iOS 17과 macOS 14를 함께 적는다(맥에서 시험하고 iPhone용으로 설치 파일을 만든다). iPhone에서만 되는 코드는 `#if os(iOS)`로 감싼다.
 - `Package.swift`는 고정된 값만 적는다. 외부 의존성, 플러그인, 매크로, 바이너리, `unsafeFlags`가 있으면 설치 파일을 만들지 않는다.
 - 화면은 `docs/screens/`와 같은 배치·색·글꼴·간격·아이콘으로 만든다. 디자인 값은 한 파일(`Theme.swift`)에 모은다. 설정 화면은 반드시 있다.
 - 저장·삭제하면 결과가 화면에 바로 보여야 한다. 실패하면 이유와 다시 할 방법을 보여 준다.
@@ -482,9 +482,9 @@ class Run:
 
     # -- one worker --
 
-    def choose(self, prefer, fails, avoid=()):
+    def choose(self, prefer, fails):
         """Lowest weekly usage is the caller's order. Two failures or a limit moves on to the next AI."""
-        able = [agent for agent in prefer if agent not in avoid and fails.get(agent, 0) < TWO]
+        able = [agent for agent in prefer if fails.get(agent, 0) < TWO]
         if not able:
             raise Blocked
         override = self.data.get("override", 0) > self.now.timestamp()
@@ -512,7 +512,7 @@ class Run:
             return next((w["used_percent"] for w in windows if w.get("label") == "주간" and type(w.get("used_percent")) in (int, float)), 100)
         return sorted(PROVIDERS, key=weekly)
 
-    def task(self, key, path, prompt, prefer, *, label, avoid=(), fails=None, commit=True, shape=DONE_SHAPE, check=None):
+    def task(self, key, path, prompt, prefer, *, label, fails=None, commit=True, shape=DONE_SHAPE, check=None):
         """Run one worker task. Returns its result once, raises Wait while it runs."""
         row = self.data["tasks"].setdefault(key, {"fails": {}, "restarts": 0})
         if "result" in row:
@@ -565,7 +565,7 @@ class Run:
                     if row["restarts"] >= RESTARTS:
                         self.failed(row, fails, "작업자가 여러 번 중단됨")
         try:
-            agent = self.choose(prefer, fails, avoid)
+            agent = self.choose(prefer, fails)
         except Blocked:
             raise Blocked(self.story(f"{label}: {row.get('reason') or (self.data.get('problem') or {}).get('text') or '두 AI 모두 실패'}")) from None
         again = row.get("agent") is not None
@@ -679,7 +679,7 @@ class Run:
             scan(json.dumps(rows, ensure_ascii=False).encode())
             return {"features": [{key: str(row[key]) for key in ("id", "title", "work")} for row in rows]}
         result = self.task("plan", self.folder, f"{self.data['order']['name']} 앱의 작업을 나눈다. docs/approval.md, docs/plan.md, docs/design.json과 docs/screens의 그림을 모두 읽는다. "
-                           "뼈대(공통 디자인·자료 저장·화면 이동·시험 틀)를 먼저 만든 뒤, 서로 다른 파일을 고쳐 동시에 진행할 수 있는 기능 묶음 1~4개로 나눈다. 설정 화면과 결제 화면도 어느 묶음에 넣는다. 코드는 쓰지 않는다.",
+                           "뼈대(공통 디자인·자료 저장·화면 이동·시험 틀)를 먼저 만든 뒤, 서로 다른 파일을 고쳐 동시에 진행할 수 있는 기능 묶음 1~4개로 나눈다. 설정 화면과 (승인 문서에 있으면) 결제 화면도 어느 묶음에 넣는다. 코드는 쓰지 않는다.",
                            ["claude", "codex"], label="작업 분할", commit=False, check=check,
                            shape='{"status": "done", "summary": "...", "features": [{"id": "records", "title": "기록 저장·삭제", "work": "맡을 화면·파일·시험을 구체적으로"}]}')
         self.data["features"] = result["features"]
@@ -785,7 +785,10 @@ class Run:
         self.to("review")
 
     def review(self):
-        """Every part is reviewed by an AI that did not make it."""
+        """Every part is reviewed by an AI that did not make it.
+
+        While that AI is at its usage limit and no other can do it, a new session of the same AI reviews, so the app
+        does not stand still for days. The build record names maker and reviewer, and the final card says so."""
         head = git(self.folder, "rev-parse", "HEAD")
         makers = list(dict.fromkeys(row["agent"] for row in self.data["commits"]))
         findings = []
@@ -811,11 +814,13 @@ class Run:
             diff = self.folder / ".orca-work" / f"review-{maker}.diff"
             diff.parent.mkdir(exist_ok=True)
             diff.write_text("\n".join(git(self.folder, "diff", "--no-ext-diff", f"{row['from']}..{row['to']}") for row in mine), encoding="utf-8")
+            others = [agent for agent in ("codex", "claude", "antigravity") if agent != maker]
+            held = all(self.limits.hold(agent, self.now, self.data.get("override", 0) > self.now.timestamp()) for agent in others if agent in PROVIDERS)
             result = self.task(f"review-{maker}-{head[:10]}", self.folder,
-                               f"너는 이 코드를 만들지 않은 검토자다. {AGENTS[maker]}가 만든 다음 변경을 검토한다. 소스는 고치지 않는다. 같은 변경을 .orca-work/{diff.name}에도 적어 두었다.\n{ranges}\n"
+                               f"너는 새 대화에서 이 코드를 처음 보는, 만들지 않은 검토자다. {AGENTS[maker]}가 만든 다음 변경을 검토한다. 소스는 고치지 않는다. 같은 변경을 .orca-work/{diff.name}에도 적어 두었다.\n{ranges}\n"
                                "화면을 docs/screens 그림·docs/design.json 규칙과 하나씩 비교하고, 시험이 실제 화면 상태를 확인하는지 본다. 사용자에게 영향을 주는 문제만 적는다. "
                                "완성 기준마다 파일:줄 또는 시험 이름을 근거로 적는다(해당 없으면 「해당 없음: 이유」).",
-                               [agent for agent in ("codex", "claude", "antigravity") if agent != maker], avoid=(maker,), label="독립 검토", commit=False, check=check,
+                               [*others, maker] if held else others, label="독립 검토", commit=False, check=check,
                                shape='{"status": "done", "summary": "...", "verdict": "pass 또는 fail", "findings": ["파일:줄 문제와 고칠 방법"], "criteria": {' + ", ".join(f'"{key}": "근거"' for key in CRITERIA) + "}}")
             passed = result["verdict"] == "pass"
             self.data["reviews"][maker] = {"passed": passed, "last": mine[-1]["to"], "reviewer": result["agent"], "criteria": result["criteria"], "summary": str(result.get("summary"))[:300]}
@@ -832,8 +837,8 @@ class Run:
         icons = [path for path in (folder / "Sources/InstallApp/Assets.xcassets/AppIcon.appiconset").glob("*.png")]
         if not any(path.read_bytes()[16:24] == b"\0\0\4\0" * 2 for path in icons):
             lacking.append("1024px 앱 아이콘")
-        if not any(path.is_file() for path in folder.glob("Sources/**/PrivacyInfo.xcprivacy")):
-            lacking.append("PrivacyInfo.xcprivacy")
+        if not any(path.is_file() for path in folder.glob("Sources/InstallApp/PrivacyInfo.xcprivacy")):
+            lacking.append("Sources/InstallApp/PrivacyInfo.xcprivacy")
         source = "\n".join(path.read_text(encoding="utf-8", errors="replace") for path in sorted(folder.glob("Sources/**/*.swift")) if path.is_file())
         lacking += [f"화면 「{name}」" for name in re.findall(r"^화면: ([^|\n]+)\|", (folder / "docs/approval.md").read_text(encoding="utf-8"), re.M)
                     if name.strip() not in source and "기능" not in name] if self.data["order"]["kind"] == "new" else []
@@ -848,15 +853,16 @@ class Run:
         self.report("working", "설치 파일 만들기", "아이폰에 설치할 파일을 만드는 중")
         made = {}
         for _ in range(2):  # look for or build the file again before calling it a problem
-            made = self.tools.build(self.folder, self.app, self.bundle)
+            made = self.tools.build(self.folder, self.app, self.bundle, self.data["order"]["name"])
             path = Path(str(made.get("artifact_path")))
             if not made.get("error") and path.is_file() and digest(path.read_bytes()) == made["artifact_sha256"]:
                 break
-            made = {"error": made.get("error") or "설치 파일이 만든 자리에 없음"}
+            made = {"error": made.get("error") or "설치 파일이 만든 자리에 없음", "detail": made.get("detail", "")}
             if made["error"] in OWNER_ERRORS:
                 raise Blocked(f"설치 파일을 만들지 못함({made['error']}) · {OWNER_GUIDE}")
         if made.get("error"):
-            self.problem("install", f"설치 파일 만들기 실패: {made['error']}. docs/RULES.md의 패키지 구조와 `swift test`를 확인한다.")
+            self.problem("install", f"설치 파일 만들기 실패: {made['error']}. docs/RULES.md의 패키지 구조와 `swift test`를 확인한다."
+                         + (f"\niPhone용으로 만들 때 나온 오류(맥 시험에는 안 나올 수 있음):\n{made['detail']}" if made.get("detail") else ""))
             return
         reviews = self.data["reviews"]
         self.data["build"] = {

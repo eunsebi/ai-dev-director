@@ -108,6 +108,25 @@ def test_install_pins_reviewed_source_and_uploads_one_result(tmp_path, approved,
     assert not mac_test.live_mission(mail, manifest)
 
 
+def test_compiler_errors_name_only_files_of_the_app(tmp_path):
+    line = f"{tmp_path}/Sources/InstallCore/A.swift:3:5: error: cannot find 'x' in scope"
+    result = SimpleNamespace(stdout=f"note: x\n{line}\n{line}\n", stderr="")
+    assert apps_ios_runner.compiler_errors(result, tmp_path) == "Sources/InstallCore/A.swift:3:5: error: cannot find 'x' in scope"
+
+
+def test_a_new_app_is_installed_under_its_own_name_in_korean(tmp_path):
+    from core.apps_ios_project import integrate
+    for name in ("Package.swift", "Sources/InstallApp/App.swift", "Sources/InstallApp/Screens/Home.swift", "Sources/InstallApp/PrivacyInfo.xcprivacy"):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text("x")
+    project = plistlib.loads((integrate(tmp_path, "app-1", "물준날") / "project.pbxproj").read_bytes())["objects"].values()
+    settings = [row["buildSettings"] for row in project if row["isa"] == "XCBuildConfiguration"]
+    assert [row["INFOPLIST_KEY_CFBundleDisplayName"] for row in settings if "PRODUCT_NAME" in row] == ["물준날"]
+    assert [row["developmentRegion"] for row in project if row["isa"] == "PBXProject"] == ["ko"]
+    paths = {row.get("path") for row in project if row["isa"] == "PBXFileReference"}
+    assert {"Sources/InstallApp/Screens/Home.swift", "Sources/InstallApp/PrivacyInfo.xcprivacy"} <= paths
+
+
 def test_missing_team_never_invokes_signing(monkeypatch, tmp_path):
     monkeypatch.delenv("APPS_IOS_DEVELOPMENT_TEAM", raising=False)
     monkeypatch.setattr(apps_ios_runner, "run_tool", lambda *args: pytest.fail("unexpected tool"))

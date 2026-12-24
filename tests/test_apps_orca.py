@@ -127,10 +127,11 @@ class Tools:
         passed = [name for name in apps_orca.REQUIRED if name not in failures]
         return {"passed": passed, "failures": failures, "ok": not failures, "errors": []}
 
-    def build(self, folder, app, bundle):
+    def build(self, folder, app, bundle, name):
+        assert name == "물준날"  # the Home Screen name
         self.builds += 1
         if self.error:
-            return {"error": self.error}
+            return {"error": self.error, "detail": "Sources/InstallCore/A.swift:3:5: error: cannot find 'x' in scope"}
         sha = hashlib.sha256(apps_orca.git(folder, "rev-parse", "HEAD").encode()).hexdigest()
         path = self.state / "ios-install-builds" / app / bundle / sha / "install.zip"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -328,6 +329,44 @@ def test_one_ai_at_its_limit_hands_over_and_both_wait_for_the_reset(world):
     world.limits.used = {"ANTHROPIC": (1, 10), "OPENAI": (1, 86)}
     world.step()
     assert len(world.orca.jobs) == 2 and world.orca.jobs[1][0] == "claude"
+
+
+def test_while_the_other_ai_is_at_its_limit_a_new_session_reviews(world):
+    world.server.mac = "run"
+    world.limits.used["OPENAI"] = (1, 87)
+    world.publish()
+    world.run(until=lambda: phase(world) == "review" and "만들지 않은 검토자" in world.orca.jobs[-1][2])
+    assert {agent for agent, _, prompt in world.orca.jobs if "만들지 않은 검토자" not in prompt} == {"claude"}
+    # Another AI comes first. Only when that fails twice, the same AI looks at the code in a new session.
+    for expected in ("antigravity", "antigravity", "claude"):
+        assert world.orca.jobs[-1][0] == expected and "만들지 않은 검토자" in world.orca.jobs[-1][2]
+        if expected == "antigravity":
+            world.finish(status="blocked", summary="응답 없음")
+            world.step()
+    world.run()
+    build = world.status()["build"]
+    assert build["makers"] == ["claude"] and build["reviewers"] == ["claude"]
+
+
+def test_a_maker_never_reviews_itself_while_another_ai_is_free(world):
+    world.server.mac = "run"
+    world.publish()
+    world.run(until=lambda: phase(world) == "review" and "만들지 않은 검토자" in world.orca.jobs[-1][2])
+    for _ in range(8):
+        if world.status()["state"] == "blocked":
+            break
+        assert "claude가" not in world.orca.jobs[-1][2] and world.orca.jobs[-1][0] != "claude"
+        world.finish(status="blocked", summary="응답 없음")
+        world.step()
+    assert world.status()["state"] == "blocked"
+
+
+def test_a_compile_error_only_seen_for_the_iphone_reaches_the_worker(world):
+    world.tools.error = "build_failed"
+    world.server.mac = "run"
+    world.publish()
+    world.run(until=lambda: "문제를 고친다" in world.orca.jobs[-1][2])
+    assert "cannot find 'x' in scope" in world.orca.jobs[-1][2]
 
 
 def test_ignoring_the_limit_needs_the_owners_recorded_decision_and_is_used_once(world):

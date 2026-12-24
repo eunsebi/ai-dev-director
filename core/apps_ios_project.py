@@ -197,8 +197,10 @@ class Project:
                         buildRules=[], dependencies=[], packageProductDependencies=dependencies)
 
 
-def integrate(folder, app):
-    """Known demo adapter. Other apps can supply reviewed entry sources in InstallApp/InstallWidget."""
+def integrate(folder, app, name=None):
+    """Known demo adapter. Other apps can supply reviewed entry sources in InstallApp/InstallWidget.
+
+    name: what the Home Screen shows. Given for apps developed here, which are Korean first."""
     staging = folder / "InstallEntry"
     staging.mkdir()
     if app == WASTE_APP:
@@ -218,8 +220,8 @@ def integrate(folder, app):
         libraries = ["WasteCalendarCore", "WasteCalendarUI"]
     else:
         # Entry targets compile reviewed sources and import the package product named InstallCore.
-        app_files = sorted((folder / "Sources/InstallApp").glob("*.swift"))
-        widget_files = sorted((folder / "Sources/InstallWidget").glob("*.swift"))
+        app_files = sorted((folder / "Sources/InstallApp").glob("**/*.swift"))
+        widget_files = sorted((folder / "Sources/InstallWidget").glob("**/*.swift"))
         if not app_files or not (folder / "Package.swift").is_file():
             raise ValueError("missing reviewed install targets")
         libraries, resources = ["InstallCore"], []
@@ -236,6 +238,9 @@ def integrate(folder, app):
     app_resources = list(resource_refs)
     if assets.is_dir():
         app_resources.append(project.file(assets.relative_to(folder), root, "folder.assetcatalog"))
+    privacy = folder / "Sources/InstallApp/PrivacyInfo.xcprivacy"
+    if privacy.is_file():
+        app_resources.append(project.file(privacy.relative_to(folder), root, "text.xml"))
     app_target = project.target("InstallApp", bundle_id,
                                 [project.file(path.relative_to(folder), root) for path in app_files],
                                 app_resources, products, package, libraries)
@@ -255,12 +260,16 @@ def integrate(folder, app):
                                        [project.file(path.relative_to(folder), root) for path in widget_files],
                                        resource_refs, products, package, libraries, widget=True)
         targets.append(widget_target)
+    if name:
+        for target in targets:
+            for key in project.objects[project.objects[target]["buildConfigurationList"]]["buildConfigurations"]:
+                project.objects[key]["buildSettings"]["INFOPLIST_KEY_CFBundleDisplayName"] = name
     root_project = project.add(
         "PBXProject", compatibilityVersion="Xcode 14.0", mainGroup=root, productRefGroup=products,
         buildConfigurationList=project.configuration(SDKROOT="iphoneos", IPHONEOS_DEPLOYMENT_TARGET="17.0",
                                                       SWIFT_VERSION="5.0", TARGETED_DEVICE_FAMILY="1"),
-        packageReferences=[package], targets=targets, developmentRegion="en",
-        knownRegions=["en", "Base"], projectDirPath="", projectRoot="",
+        packageReferences=[package], targets=targets, developmentRegion="ko" if name else "en",
+        knownRegions=["ko", "en", "Base"] if name else ["en", "Base"], projectDirPath="", projectRoot="",
     )
     if widget_files:
         reference = project.add("PBXContainerItemProxy", containerPortal=root_project, proxyType=1,

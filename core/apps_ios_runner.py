@@ -24,7 +24,7 @@ from core.process_runner import ProcessTreeRunner
 
 
 class BuildError(Exception):
-    pass
+    detail = ""  # compiler messages for the worker who repairs it
 
 
 def run_tool(argv, folder, activity, deadline, env):
@@ -71,6 +71,13 @@ def fix_manifest(folder, activity, deadline):
         raise ValueError("unreadable package manifest")
     text = static_package(json.loads(dumped.stdout))
     (folder / "Package.swift").write_text(text, encoding="utf-8")
+
+
+def compiler_errors(result, folder):
+    """The app's own compile errors. `swift test` runs on the Mac, so code only for the iPhone fails here for the first time."""
+    rows = [line.strip() for line in (result.stdout + "\n" + result.stderr).splitlines() if re.search(r"\berror: ", line)]
+    places = (str(Path(folder).resolve()) + "/", str(folder) + "/")
+    return "\n".join(dict.fromkeys(row.replace(places[0], "").replace(places[1], "")[:200] for row in rows))[:500]
 
 
 def signing_failure(result):
@@ -145,11 +152,12 @@ def build(folder, state, manifest, activity, budget):
     assets = folder / "Sources/InstallApp/Assets.xcassets"
     if assets.is_dir():
         from core.apps_release import TESTS
+        required = manifest.get("tests") or TESTS
         lines = (tested.stdout + tested.stderr).splitlines()
-        if not all(any(name in line and "passed" in line for line in lines) for name in TESTS):
+        if not all(any(name in line and "passed" in line for line in lines) for name in required):
             raise BuildError("tests_failed")
     try:
-        project = integrate(folder, manifest["app_key"])
+        project = integrate(folder, manifest["app_key"], manifest.get("name"))
         fix_manifest(folder, activity, deadline)
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         raise BuildError("integration_unsupported") from None
@@ -161,7 +169,9 @@ def build(folder, state, manifest, activity, budget):
         command.append(f"DEVELOPMENT_TEAM={team}")
     result = run_tool([*command, "build"], folder, activity, deadline, env)
     if result.exit_code:
-        raise BuildError(signing_failure(result))
+        error = BuildError(signing_failure(result))
+        error.detail = compiler_errors(result, folder) if str(error) == "build_failed" else ""
+        raise error
     app = derived / "Build/Products/Release-iphoneos/InstallApp.app"
     widget = app / "PlugIns/InstallWidget.appex"
     if assets.is_dir() and not (app / "Assets.car").is_file():
