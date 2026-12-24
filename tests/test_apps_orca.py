@@ -1004,5 +1004,6 @@ def test_new_findings_are_not_the_same_problem(world, repeated):
             else:
                 world.play(*job)
         world.played = len(world.orca.jobs)
+    assert "한 번에 모두 적는다" in asked[0]
     assert "지난번에 지적해 고치게 한 문제" not in asked[0] and "문제 0번" in asked[1] and "문제 1번" in asked[2]
     assert sum(data["misses"].get("review", {}).values()) == (2 if repeated else 0)
