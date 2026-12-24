@@ -809,7 +809,10 @@ class Run:
     def fix(self):
         issue = self.data["problem"]
         key = f"fix-{issue['round']}"
-        if key not in self.data["tasks"] and self.data.get("fixes", 0) >= FIXES:
+        # A "repair" of a fault that was not the app's changed nothing, so it does not use up the app's tries. Twice at most.
+        saved = {row["key"] for row in self.data["commits"]}
+        empty = sum(name.startswith("fix-") and "result" in row and name not in saved for name, row in self.data["tasks"].items())
+        if key not in self.data["tasks"] and self.data.get("fixes", 0) - min(empty, 2) >= FIXES:
             raise Blocked(self.story(f"{FIXES}번 고쳐도 문제가 남음: {issue['text']}"))
         misses = self.data.setdefault("misses", {}).setdefault(issue["kind"], {})
         if key not in self.data["tasks"]:
@@ -887,14 +890,17 @@ class Run:
                                f"너는 새 대화에서 이 코드를 처음 보는, 만들지 않은 검토자다. {AGENTS[maker]}가 만든 다음 변경을 검토한다. 소스는 고치지 않는다. 같은 변경을 .orca-work/{diff.name}에도 적어 두었다.\n{ranges}\n"
                                "화면을 docs/screens 그림·docs/design.json 규칙과 하나씩 비교하고, 시험이 실제 화면 상태를 확인하는지 본다. 사용자에게 영향을 주는 문제만 적는다. "
                                "고칠 기회가 정해져 있으니 모든 화면·입력·글자 크기·실패 경우를 끝까지 보고 한 번에 모두 적는다. 같은 원인이 다른 화면에도 있으면 그 자리도 함께 적는다. "
+                               "출시를 막을 문제만 findings에 적고 하나라도 있으면 fail로 한다: 기능이 안 되거나 자료를 잃음, 버튼을 누를 수 없거나 화면을 벗어날 수 없음, 완성 기준·확정 화면과 다름, "
+                               "보통 글자 크기(xSmall~xxxLarge)에서 글자가 잘리거나 겹침, 손쉬운 사용 글자(AX1~AX5)에서 내용을 읽을 방법이 없음. "
+                               "그 밖의 것(손쉬운 사용 글자에서 줄바꿈이 어색함, 드문 값의 표기 차이 등)은 suggestions에 적고 이것만 있으면 pass로 한다. "
                                "확정한 화면에 보이는 기능은 기획서에 없어도 문제로 적지 않는다. 기록을 자동으로 지우는 기능이 있으면 대상·기한·끄기가 규칙대로인지 코드와 시험에서 꼭 확인한다. "
                                + self.before("review") +
                                "완성 기준마다 파일:줄 또는 시험 이름을 근거로 적는다(해당 없으면 「해당 없음: 이유」). "
                                "빌드와 시험은 맥 프로그램이 이 코드로 이미 돌려 모두 통과했다. 직접 돌리지 못한 것은 근거에 적지 않는다.",
                                [*others, maker] if held else others, label="독립 검토", commit=False, check=check,
-                               shape='{"status": "done", "summary": "...", "verdict": "pass 또는 fail", "findings": ["파일:줄 문제와 고칠 방법"], "repeated": "true 또는 false", "criteria": {' + ", ".join(f'"{key}": "근거"' for key in CRITERIA) + "}}")
+                               shape='{"status": "done", "summary": "...", "verdict": "pass 또는 fail", "findings": ["파일:줄 문제와 고칠 방법"], "suggestions": ["파일:줄 나중에 다듬을 점"], "repeated": "true 또는 false", "criteria": {' + ", ".join(f'"{key}": "근거"' for key in CRITERIA) + "}}")
             passed = result["verdict"] == "pass"
-            self.data["reviews"][maker] = {"passed": passed, "last": mine[-1]["to"], "reviewer": result["agent"], "criteria": result["criteria"], "summary": str(result.get("summary"))[:300]}
+            self.data["reviews"][maker] = {"passed": passed, "last": mine[-1]["to"], "reviewer": result["agent"], "criteria": result["criteria"], "suggestions": [str(row)[:600] for row in result.get("suggestions") or []][:20] if isinstance(result.get("suggestions"), list) else [], "summary": str(result.get("summary"))[:300]}
             self.save()
             findings += [] if passed else result["findings"]
             same = same or not passed and str(result.get("repeated")).lower() != "false"

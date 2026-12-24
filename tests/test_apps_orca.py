@@ -1007,3 +1007,35 @@ def test_new_findings_are_not_the_same_problem(world, repeated):
     assert "한 번에 모두 적는다" in asked[0]
     assert "지난번에 지적해 고치게 한 문제" not in asked[0] and "문제 0번" in asked[1] and "문제 1번" in asked[2]
     assert sum(data["misses"].get("review", {}).values()) == (2 if repeated else 0)
+
+
+def test_suggestions_are_kept_and_do_not_stop_the_app(world):
+    """Reported 2026-12-24: reviews kept finding awkward line breaks at the largest text sizes until the repairs ran out."""
+    world.publish()
+    world.server.mac = "run"
+    world.run(until=lambda: "만들지 않은 검토자" in (world.orca.jobs or [("", "", "")])[-1][2])
+    assert "출시를 막을 문제만" in world.orca.jobs[-1][2]
+    for job in world.orca.jobs[world.played:]:
+        world.play(*job, suggestions=["App.swift:1 AX5에서 줄바꿈이 어색함"])
+    world.played = len(world.orca.jobs)
+    world.run()
+    data = read_json(world.state / "apps-dev/sample.json")
+    assert world.tools.builds == 1 and not data.get("fixes")
+    assert any(row["suggestions"] == ["App.swift:1 AX5에서 줄바꿈이 어색함"] for row in data["reviews"].values())
+
+
+@pytest.mark.parametrize("empty, stops", [(0, True), (1, False), (5, True)])
+def test_a_repair_that_changed_nothing_does_not_use_up_a_try(world, empty, stops):
+    world.publish()
+    world.server.mac = "run"
+    world.tools.broken = [["testSave"]] * 3
+    world.run(until=lambda: phase(world) == "fix")
+    path = world.state / "apps-dev/sample.json"
+    data = read_json(path)
+    data["tasks"] = {key: row for key, row in data["tasks"].items() if not key.startswith("fix-")}
+    data["tasks"].update({f"fix-{n}": {"fails": {}, "restarts": 0, "result": {"agent": "claude"}} for n in range(1, 1 + empty)})
+    count = apps_orca.FIXES + (3 if empty == 5 else 0)
+    data["fixes"], data["problem"]["round"] = count, count + 1
+    path.write_text(json.dumps(data, ensure_ascii=False))
+    world.step()
+    assert bool(read_json(path).get("blocked")) == stops
