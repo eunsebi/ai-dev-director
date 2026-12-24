@@ -973,3 +973,13 @@ def test_an_app_that_waits_for_another_ai_after_empty_repairs_is_opened_again(wo
     world.run()
     data = read_json(path)
     assert world.tools.builds == 1 and data["fixes"] == 1 and not data["misses"]["simulate"]
+
+
+def test_workers_are_told_not_to_measure_pixels(world):
+    """Reported 2026-12-24: a worker's test of drawn colours passed for the worker and failed in the program's own run."""
+    world.publish()
+    world.server.mac = "run"
+    world.tools.broken = [["testScreenColours"]]
+    world.run(until=lambda: phase(world) == "fix")
+    assert apps_orca.PIXELS in (world.root / "sample/docs/RULES.md").read_text()
+    assert "앱의 문제를 고친다" in world.orca.jobs[-1][2] and apps_orca.PIXELS in world.orca.jobs[-1][2]

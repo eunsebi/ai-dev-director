@@ -320,6 +320,8 @@ def check_order(folder, manifest, trial):
 
 STEPS = {"new": ("plan", "skeleton", "features", "merge", "test", "review", "check", "simulate", "install"), "revision": ("change", "test", "review", "check", "simulate", "install")}
 
+PIXELS = ("맥 프로그램은 화면이 없는 곳에서 새 사본으로 시험을 돌린다. 화면을 그려 점의 색이나 위치를 재는 시험은 작업자에게서 통과해도 거기서 실패할 수 있으니 쓰지 않는다. "
+          "보이는 모양은 시뮬레이터 확인 단계가 확정 그림과 비교하므로, 시험은 상태와 값(무엇을 보이는지, 겹치지 않게 계산한 크기)을 확인한다.")
 WORK_MAX = 4000  # letters of work described for one feature
 RULES = """# {name} 작업 규칙
 
@@ -333,6 +335,7 @@ RULES = """# {name} 작업 규칙
 - 화면은 `docs/screens/`와 같은 배치·색·글꼴·간격·아이콘으로 만든다. 디자인 값은 한 파일(`Theme.swift`)에 모은다. 설정 화면은 반드시 있다.
 - 저장·삭제하면 결과가 화면에 바로 보여야 한다. 실패하면 이유와 다시 할 방법을 보여 준다.
 - 시험은 `swift test --disable-sandbox`로 돈다(작업자는 이미 쓰기 제한 안에서 돈다). 이 폴더 밖 쓰기·네트워크·`.git` 쓰기는 막혀 있으니 돌아갈 길을 찾지 않는다. 커밋은 맥 프로그램이 확인한 뒤 한다.
+- {pixels}
 - 시뮬레이터 확인: 맥 프로그램이 iPhone 시뮬레이터(가상 아이폰)에서 앱을 실행 인자 `-approvedScreen 01`처럼 열어 화면마다 캡처하고 `docs/screens/01.png`와 비교한다. 이 인자를 받으면 번호에 맞는 화면을 그림과 같은 상태·예시 자료·날짜로 바로 연다. 예시 자료는 메모리에만 두고 사용자 저장소에 쓰지 않는다. 이 코드와 예시 자료는 모두 `#if targetEnvironment(simulator)`로 감싸 실제 iPhone용 설치 파일에 들어가지 않게 한다. 인자가 없으면 시뮬레이터에서도 평소처럼 첫 실행 화면과 빈 저장소로 연다.
 - 꼭 있어야 하는 시험을 만든다. 꼭 있어야 하는 시험: {tests}. 이름만 만들지 말고 실제 화면 상태(보이는 글자·목록 개수)를 확인한다.
 - 완성 기준:
@@ -494,7 +497,7 @@ class Run:
         else:
             (docs / "revisions").mkdir(exist_ok=True)
             (docs / "revisions" / f"{order['approval']}.md").write_text(f"# {order['round']}번째 수정 요청\n\n{order['memo'].strip()}\n", encoding="utf-8")
-        (docs / "RULES.md").write_text(RULES.format(
+        (docs / "RULES.md").write_text(RULES.format(pixels=PIXELS, 
             name=order["name"], folder=folder, tests=", ".join(required(folder)), criteria="\n".join(f"  - {key}: {text}" for key, text in CRITERIA.items())), encoding="utf-8")
         git(folder, "add", "-A")
         if git(folder, "diff", "--cached", "--quiet", check=False):
@@ -817,7 +820,8 @@ class Run:
             misses.clear()
             self.to("test")
             return
-        result = self.task(key, self.folder, f"{self.data['order']['name']} 앱의 문제를 고친다. 시험을 지우거나 약하게 바꿔서 통과시키지 않는다.\n문제:\n{issue['text']}",
+        pixels = f"다만 {PIXELS} 실패한 시험이 그런 시험이면 상태와 값을 확인하는 시험으로 바꾼다.\n" if issue["kind"] == "test" else ""
+        result = self.task(key, self.folder, f"{self.data['order']['name']} 앱의 문제를 고친다. 시험을 지우거나 약하게 바꿔서 통과시키지 않는다.\n{pixels}문제:\n{issue['text']}",
                            self.by_usage(), label="문제 해결", fails=misses, check=None if doubt else self.committed(self.folder), unsure=doubt)
         if self.data["tasks"][key]["head"] != git(self.folder, "rev-parse", "HEAD"):
             misses[result["agent"]] = misses.get(result["agent"], 0) + 1
