@@ -881,3 +881,31 @@ def test_the_simulator_run_makes_and_removes_only_its_own_device(tmp_path, monke
     (source / "Sources/A.swift").write_text('let path = "/Users/someone/file"')
     with pytest.raises(BuildError, match="앱 밖"):
         apps_simulator.show(source, "sample", "물준날", ["01"], tmp_path / "out", 60, **options)
+
+
+def test_a_detailed_split_is_accepted_and_a_wrong_one_says_why(world):
+    """Reported 2026-12-24: limits the worker was never told about failed a good split twice, which stops the app."""
+    world.publish()
+    world.server.mac = "run"
+    world.run(until=lambda: world.orca.jobs)
+    assert f"{apps_orca.WORK_MAX // 2}자" in world.orca.jobs[-1][2] and "2~21자" in world.orca.jobs[-1][2]
+    world.finish(features=[{"id": "records", "title": "기록", "work": "가" * (apps_orca.WORK_MAX + 1)}])
+    world.step()
+    again = world.orca.jobs[-1][2]
+    assert len(world.orca.jobs) == 2 and "「records」의 work" in again and f"지금 {apps_orca.WORK_MAX + 1}자" in again
+    world.finish(features=[{"id": "detail_returned", "title": "상세·돌려받은 기록", "work": "나" * 1700}, {"id": "settings", "title": "설정", "work": "설정 화면"}])
+    world.step()
+    data = read_json(world.state / "apps-dev/sample.json")
+    assert data["phase"] == "skeleton" and [row["id"] for row in data["features"]] == ["detail-returned", "settings"]
+
+
+def test_every_review_finding_reaches_the_worker(world):
+    world.publish()
+    world.server.mac = "run"
+    findings = [f"App.swift:{n} " + "문제 설명 " * 20 for n in range(12)]
+    world.run(until=lambda: "만들지 않은 검토자" in (world.orca.jobs or [("", "", "")])[-1][2])
+    for job in world.orca.jobs[world.played:]:
+        world.play(*job, verdict="fail", findings=findings)
+    world.played = len(world.orca.jobs)
+    world.run(until=lambda: "앱의 문제를 고친다" in world.orca.jobs[-1][2])
+    assert "App.swift:0 " in world.orca.jobs[-1][2] and "App.swift:11 " in world.orca.jobs[-1][2]

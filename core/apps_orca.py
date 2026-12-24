@@ -319,6 +319,7 @@ def check_order(folder, manifest, trial):
 
 STEPS = {"new": ("plan", "skeleton", "features", "merge", "test", "review", "check", "simulate", "install"), "revision": ("change", "test", "review", "check", "simulate", "install")}
 
+WORK_MAX = 4000  # letters of work described for one feature
 RULES = """# {name} 작업 규칙
 
 - 이 폴더(`{folder}`)와 이 앱만 다룬다. 다른 폴더·저장소·설정은 읽기 확인도 하지 않는다.
@@ -702,14 +703,23 @@ class Run:
     def plan(self):
         def check(result, _):
             rows = result.get("features")
-            if (not isinstance(rows, list) or not 1 <= len(rows) <= 4 or any(
-                    not isinstance(row, dict) or not re.fullmatch(r"[a-z][a-z0-9-]{1,20}", str(row.get("id"))) or not 5 <= len(str(row.get("work"))) <= 1200
-                    or not 2 <= len(str(row.get("title"))) <= 40 for row in rows) or len({row["id"] for row in rows}) != len(rows)):
-                raise Retry("작업 분할 형식 오류")
+            if not isinstance(rows, list) or not 1 <= len(rows) <= 4 or not all(isinstance(row, dict) for row in rows):
+                raise Retry("작업 분할 형식 오류: features는 묶음 1~4개의 목록")
+            rows = [{**row, "id": str(row.get("id")).lower().replace("_", "-")} for row in rows]
+            for row in rows:
+                if not re.fullmatch(r"[a-z][a-z0-9-]{1,20}", row["id"]):
+                    raise Retry(f"작업 분할 형식 오류: id 「{row['id'][:30]}」는 영문 소문자로 시작하는 2~21자(소문자·숫자·-)여야 함")
+                if not 2 <= len(str(row.get("title"))) <= 40:
+                    raise Retry(f"작업 분할 형식 오류: 「{row['id']}」의 title은 2~40자여야 함")
+                if not 5 <= len(str(row.get("work"))) <= WORK_MAX:
+                    raise Retry(f"작업 분할 형식 오류: 「{row['id']}」의 work는 5~{WORK_MAX}자여야 함(지금 {len(str(row.get('work')))}자)")
+            if len({row["id"] for row in rows}) != len(rows):
+                raise Retry("작업 분할 형식 오류: 같은 id가 두 번 나옴")
             scan(json.dumps(rows, ensure_ascii=False).encode())
             return {"features": [{key: str(row[key]) for key in ("id", "title", "work")} for row in rows]}
         result = self.task("plan", self.folder, f"{self.data['order']['name']} 앱의 작업을 나눈다. docs/approval.md, docs/plan.md, docs/design.json과 docs/screens의 그림을 모두 읽는다. "
-                           "뼈대(공통 디자인·자료 저장·화면 이동·시험 틀)를 먼저 만든 뒤, 서로 다른 파일을 고쳐 동시에 진행할 수 있는 기능 묶음 1~4개로 나눈다. 설정 화면과 (승인 문서에 있으면) 결제 화면도 어느 묶음에 넣는다. 코드는 쓰지 않는다.",
+                           "뼈대(공통 디자인·자료 저장·화면 이동·시험 틀)를 먼저 만든 뒤, 서로 다른 파일을 고쳐 동시에 진행할 수 있는 기능 묶음 1~4개로 나눈다. 설정 화면과 (승인 문서에 있으면) 결제 화면도 어느 묶음에 넣는다. 코드는 쓰지 않는다. "
+                           f"id는 영문 소문자로 시작하는 2~21자(소문자·숫자·-), title은 2~40자, work는 묶음마다 {WORK_MAX // 2}자 안쪽으로 쓴다.",
                            ["claude", "codex"], label="작업 분할", commit=False, check=check,
                            shape='{"status": "done", "summary": "...", "features": [{"id": "records", "title": "기록 저장·삭제", "work": "맡을 화면·파일·시험을 구체적으로"}]}')
         self.data["features"] = result["features"]
@@ -786,7 +796,7 @@ class Run:
     def problem(self, kind, text):
         """Misses are counted per kind for the whole bundle, so taking turns between two kinds never starts over."""
         old = self.data.get("problem") or {}
-        self.data["problem"] = {"kind": kind, "text": text[:600], "round": old.get("round", 0) + 1}
+        self.data["problem"] = {"kind": kind, "text": text[:4000], "round": old.get("round", 0) + 1}
         self.to("fix")
 
     def fix(self):
