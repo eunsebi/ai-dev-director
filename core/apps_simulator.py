@@ -70,7 +70,11 @@ def show(folder, app, name, numbers, out, budget, *, tool=run_tool, sleep=time.s
                   "-derivedDataPath", str(folder / "derived"), "ARCHS=arm64", "CODE_SIGNING_ALLOWED=NO", "build"], folder, activity, deadline, env)
     product = folder / "derived/Build/Products/Release-iphonesimulator/InstallApp.app"
     if built.exit_code or not product.is_dir():
-        raise broken("시뮬레이터용 빌드 실패", compiler_errors(built, folder))
+        (out.parent / "simulator-build.log").write_text((built.stdout + "\n" + built.stderr)[-200_000:], encoding="utf-8")
+        reasons = compiler_errors(built, folder)
+        if not reasons:  # the build tool stopped by itself: nothing for the app's worker to repair, so it is run again
+            raise ToolError("시뮬레이터용 빌드가 오류 표시 없이 끝남")
+        raise broken("시뮬레이터용 빌드 실패", reasons)
 
     def simctl(*args, check=True):
         done = tool(["/usr/bin/xcrun", "simctl", *args], folder, activity, deadline, env)

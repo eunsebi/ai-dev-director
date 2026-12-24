@@ -923,3 +923,32 @@ def test_a_review_with_evidence_is_kept_even_if_the_reviewer_could_not_run_tests
     world.step()
     again = [row for row in world.orca.jobs[before:] if "release_ready" in row[2] and "지난번 실패 이유" in row[2]]
     assert len(again) == launches
+
+
+def test_a_worker_may_answer_that_the_app_had_nothing_to_repair_when_it_did_not_open(world):
+    """Reported 2026-12-24: one unexplained build failure was given to a worker that had nothing to change."""
+    world.publish()
+    world.server.mac = "run"
+    world.tools.simulator = [{"error": "시뮬레이터에서 앱이 바로 꺼짐", "detail": "01", "app": True}]
+    world.run(until=lambda: phase(world) == "fix")
+    opened = world.tools.opened
+    world.finish(change=False)
+    world.run()
+    data = read_json(world.state / "apps-dev/sample.json")
+    assert world.tools.opened == opened + 1 and world.tools.builds == 1 and data["fixes"] == 1
+    assert not any(data["misses"].get("simulate", {}).values()) and not data["tasks"]["fix-1"]["fails"]
+
+
+def test_a_build_that_stops_without_a_compile_error_is_the_tools_fault(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from core import apps_simulator
+    from core.apps_ios_runner import BuildError
+    monkeypatch.setattr(apps_simulator, "integrate", lambda *a: tmp_path / "x")
+    monkeypatch.setattr(apps_simulator, "fix_manifest", lambda *a: None)
+    (tmp_path / "Sources").mkdir()
+    said = ["Command failed", "A.swift:3:1: error: cannot find 'x'"]
+    for text, kind in zip(said, (apps_simulator.ToolError, BuildError)):
+        with pytest.raises(kind) as caught:
+            apps_simulator.show(tmp_path, "sample", "물준날", ["01"], tmp_path / "out", 60, tool=lambda *_: SimpleNamespace(exit_code=65, stdout=text, stderr=""))
+        assert text in (tmp_path / "simulator-build.log").read_text()
+    assert "A.swift:3:1" in caught.value.detail

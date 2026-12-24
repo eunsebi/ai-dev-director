@@ -808,9 +808,12 @@ class Run:
         misses = self.data.setdefault("misses", {}).setdefault(issue["kind"], {})
         if key not in self.data["tasks"]:
             self.data["fixes"] = self.data.get("fixes", 0) + 1
+        # The app could not be opened, and that can also be the simulator's fault: "nothing to repair" is an answer, so it is opened again.
+        doubt = issue["kind"] == "simulate" and self.data.get("shots") != git(self.folder, "rev-parse", "HEAD")
         result = self.task(key, self.folder, f"{self.data['order']['name']} 앱의 문제를 고친다. 시험을 지우거나 약하게 바꿔서 통과시키지 않는다.\n문제:\n{issue['text']}",
-                           self.by_usage(), label="문제 해결", fails=misses, check=self.committed(self.folder))
-        misses[result["agent"]] = misses.get(result["agent"], 0) + 1
+                           self.by_usage(), label="문제 해결", fails=misses, check=None if doubt else self.committed(self.folder))
+        if self.data["tasks"][key]["head"] != git(self.folder, "rev-parse", "HEAD"):
+            misses[result["agent"]] = misses.get(result["agent"], 0) + 1
         self.to("test")
 
     def test(self):
