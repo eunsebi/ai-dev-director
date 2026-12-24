@@ -225,3 +225,13 @@ def test_a_package_that_could_run_or_fetch_code_is_refused(change):
     assert '.target(name: "A"' in static_package(good)
     with pytest.raises((ValueError, KeyError)):
         static_package({**good, **change})
+
+
+def test_the_package_never_offers_a_second_app_scheme():
+    """Reported 2026-12-24: xcodebuild built the package's InstallApp instead of the app, and no install file could be made."""
+    text = static_package({"name": "InstallCore", "toolsVersion": {"_version": "5.9.0"}, "dependencies": [],
+                           "products": [{"name": "InstallCore", "type": {"library": ["automatic"]}, "targets": ["InstallCore"]},
+                                        {"name": "InstallApp", "type": {"executable": None}, "targets": ["InstallApp"]}],
+                           "targets": [{"name": "InstallCore", "type": "regular"},
+                                       {"name": "InstallApp", "type": "executable", "exclude": ["Assets.xcassets"], "dependencies": [{"byName": ["InstallCore", None]}]}]})
+    assert 'name: "InstallCore"' in text and "InstallApp" not in text

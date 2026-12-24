@@ -123,7 +123,10 @@ def static_package(data):
         parts += ["resources: [" + ", ".join(map(resource, row["resources"])) + "]"] if row.get("resources") else []
         parts += [f"publicHeadersPath: {word(row['publicHeadersPath'], True)}"] if row.get("publicHeadersPath") else []
         parts += [f"{name}: [{', '.join(groups[tool])}]" for tool, name in (("c", "cSettings"), ("cxx", "cxxSettings"), ("swift", "swiftSettings"), ("linker", "linkerSettings")) if groups[tool]]
-        targets.append(f".{'executableTarget' if row['type'] == 'executable' else 'target'}({', '.join(parts)})")
+        # The Xcode project compiles Sources/InstallApp itself. Left in the package, an executable of the same name gives Xcode
+        # two schemes called InstallApp, and it builds the package's one: no app, only a program in the Debug folder.
+        if row["type"] != "executable":
+            targets.append(f".target({', '.join(parts)})")
     for row in data["products"]:
         only(row, "name", "type", "targets")
         (kind, detail), = row["type"].items()
@@ -131,7 +134,7 @@ def static_package(data):
             style = {"automatic": "", "static": "type: .static, ", "dynamic": "type: .dynamic, "}[detail[0]]
             products.append(f".library(name: {word(row['name'])}, {style}targets: {words(row['targets'])})")
         elif kind == "executable":
-            products.append(f".executable(name: {word(row['name'])}, targets: {words(row['targets'])})")
+            continue
         else:
             raise ValueError("unsupported package product")
     head = [f"name: {word(data['name'])}"]
