@@ -191,8 +191,9 @@ def validate(result, manifest):
 
 
 def silent(progress, now):
-    """Show a Mac that stopped answering as switched off, unless the work waits for the owner anyway."""
-    if progress["state"] in ("held", "blocked") or now - datetime.fromisoformat(progress["updated"]) < SILENT:
+    """Show a Mac that stopped answering as switched off. A state the company acts on (a decision or a limit
+    card of the owner) stays as it is, or the company would close that card."""
+    if progress["state"] in ("held", "blocked", "limit") or now - datetime.fromisoformat(progress["updated"]) < SILENT:
         return progress
     return {**progress, "state": "waiting", "detail": "맥이 꺼져 있어 대기 중 · 켜고 로그인하면 자동으로 이어서 진행"}
 

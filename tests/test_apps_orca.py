@@ -1156,3 +1156,10 @@ def test_each_level_takes_its_model_from_the_settings(tmp_path):
     assert (chosen["light"]["claude"], chosen["high"]["claude"]) == ({"model": "haiku"}, {"model": "opus"})
     flat = apps_runners.levels({"claude": {"model": "one"}})
     assert flat["light"]["claude"] == flat["high"]["claude"] == {"model": "one"}
+
+
+@pytest.mark.parametrize("state", ["limit", "blocked", "held"])
+def test_a_silent_mac_keeps_the_states_the_company_acts_on(state):
+    row = {"state": state, "detail": "d", "updated": START.isoformat()}
+    assert work.silent(row, START + timedelta(hours=3)) == row
+
